@@ -1,0 +1,2 @@
+# PixivDesktopApp
+一款可以登录pixiv的app，可以自动下载已关注的作者的作品，完全由gemini大人制作
