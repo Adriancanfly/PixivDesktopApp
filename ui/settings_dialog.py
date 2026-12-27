@@ -21,14 +21,16 @@ from PySide6.QtWidgets import (
 import config as _cfg
 from cache_utils import cleanup_cache, format_size, get_cache_stats
 from migrate_utils import is_subpath, migrate_directory
+from ui.appearance_dialog import AppearanceDialog
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, config, registry, db=None, parent=None):
+    def __init__(self, config, registry, db=None, parent=None, appearance_preview=None):
         super().__init__(parent)
         self.config = config
         self.registry = registry
         self.db = db
+        self.appearance_preview = appearance_preview
         self.setWindowTitle("设置")
         self.setMinimumWidth(580)
         self._build_ui()
@@ -37,6 +39,10 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QFormLayout()
         form.setSpacing(10)
+
+        appearance = QPushButton("外观与背景…")
+        appearance.clicked.connect(self._open_appearance)
+        form.addRow("界面外观：", appearance)
 
         # Download directory + Migrate
         dir_row = QHBoxLayout()
@@ -138,6 +144,9 @@ class SettingsDialog(QDialog):
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(save_btn)
         layout.addLayout(btn_row)
+
+    def _open_appearance(self):
+        AppearanceDialog(self.config, self.appearance_preview, self).exec()
 
     def _refresh_cache_info(self):
         cnt, total_b = get_cache_stats()

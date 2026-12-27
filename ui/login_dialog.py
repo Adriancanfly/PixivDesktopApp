@@ -113,7 +113,7 @@ class LoginDialog(QDialog):
         layout.addWidget(tabs)
 
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: #ff6684;")
+        self.status_label.setStyleSheet("color: #c0c4d4;")
         layout.addWidget(self.status_label)
 
     def _open_oauth_page(self):

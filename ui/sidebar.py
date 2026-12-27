@@ -1,10 +1,22 @@
 from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QButtonGroup, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton,
-    QToolButton, QVBoxLayout,
+    QSizePolicy, QToolButton, QVBoxLayout,
 )
 
 from .music_icons import music_icon
+
+
+class SidebarMenuButton(QToolButton):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#b9bdca"), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = self.width() - 16, self.height() // 2
+        painter.drawLine(x - 3, y - 1, x, y + 2)
+        painter.drawLine(x, y + 2, x + 3, y - 1)
 
 
 class NavigationSidebar(QFrame):
@@ -64,7 +76,7 @@ class NavigationSidebar(QFrame):
             button.setCursor(Qt.PointingHandCursor)
             button.clicked.connect(lambda _checked=False, i=index: self.page_changed.emit(i))
             button.toggled.connect(lambda checked, b=button, n=icon: b.setIcon(
-                music_icon(n, "#ff5576" if checked else "#b7b5bb")))
+                music_icon(n, "#f0eff3" if checked else "#b9bdca")))
             self.group.addButton(button)
             self.nav_buttons.append(button)
             layout.addWidget(button)
@@ -85,7 +97,7 @@ class NavigationSidebar(QFrame):
 
         divider = QFrame()
         divider.setObjectName("sideDivider")
-        divider.setFrameShape(QFrame.HLine)
+        divider.setFixedHeight(1)
         layout.addWidget(divider)
         layout.addWidget(self._caption("账号"))
         self.account_button = self._menu_button("accountButton", "account")
@@ -103,10 +115,11 @@ class NavigationSidebar(QFrame):
         return label
 
     def _menu_button(self, name, icon):
-        button = QToolButton()
+        button = SidebarMenuButton()
         button.setObjectName(name)
-        button.setIcon(music_icon(icon, "#ff6684"))
+        button.setIcon(music_icon(icon, "#c2c5d1"))
         button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         button.setCursor(Qt.PointingHandCursor)
         return button
 
@@ -143,10 +156,10 @@ class NavigationSidebar(QFrame):
         self.source_id = source_id
         provider = self.registry.get(source_id)
         name = provider.display_name if provider else source_id
-        self.source_button.setText(f"{name}  ⌄")
+        self.source_button.setText(name)
         self.source_button.setToolTip("切换站点")
         account = self._account_name(source_id)
-        self.account_button.setText(f"{account or '登录账号'}  ⌄")
+        self.account_button.setText(account or "登录账号")
         self.account_button.setToolTip(f"{name} 账号及其他站点账号")
 
     def select_page(self, index):

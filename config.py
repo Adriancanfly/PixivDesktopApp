@@ -67,6 +67,11 @@ DEFAULT_CONFIG = {
     "max_pages_per_artist": 0,
     "skip_existing": True,
     "theme": "dark",
+    "background_color": "#24252a",
+    "background_image": "",
+    "background_glass": True,
+    "background_blur_radius": 24,
+    "background_image_opacity": 75,
     "auto_check_update": True,
     "thumb_cache_days": 30,  # 0 = 永久保留
 }

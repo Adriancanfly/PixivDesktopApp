@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui.artwork_label import ArtworkLabel
 from ui.online_viewer import OnlineImageViewerDialog
 from workers import (
     ArtistAvatarWorker,
@@ -111,13 +112,13 @@ class OnlineIllustCard(QFrame):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        self.thumb_lbl = QLabel("加载缩略图…")
+        self.thumb_lbl = ArtworkLabel("加载缩略图…")
         self.thumb_lbl.setFixedSize(204, 178)
         self.thumb_lbl.setAlignment(Qt.AlignCenter)
         self.thumb_lbl.setCursor(Qt.PointingHandCursor)
         self.thumb_lbl.setToolTip("点击查看大图")
         self.thumb_lbl.setStyleSheet(
-            "background-color: #19181d; border-radius: 10px; color: #aaa7b0; font-size: 11px;"
+            "background: transparent; border-radius: 10px; color: #aaa7b0; font-size: 11px;"
         )
         self.thumb_lbl.mousePressEvent = self._on_thumb_click
         if cached_thumb:
@@ -171,7 +172,7 @@ class OnlineIllustCard(QFrame):
         tags = illust.get("tags") or []
         tag_str = " ".join(f"#{t['name']}" for t in tags[:3])
         tag_lbl = QLabel(tag_str or "无标签")
-        tag_lbl.setStyleSheet("color: #ff7893; font-size: 11px;")
+        tag_lbl.setStyleSheet("color: #c0c4d4; font-size: 11px;")
         tag_lbl.setText(tag_lbl.fontMetrics().elidedText(tag_lbl.text(), Qt.ElideRight, 202))
         tag_lbl.setToolTip("、".join(t["name"] for t in tags))
         layout.addWidget(tag_lbl)
@@ -242,7 +243,6 @@ class OnlineIllustCard(QFrame):
             self.thumb_lbl.setPixmap(
                 pm.scaled(204, 178, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             )
-            self.thumb_lbl.setText("")
 
     def mark_downloaded(self):
         self.dl_btn.setText("已下载")
@@ -415,9 +415,7 @@ class OnlineBrowserWidget(QWidget):
 
         # Row 3: Include & Exclude Tag Filter bar (applies to ALL artwork modes + Artist page)
         self.filter_bar = QFrame()
-        self.filter_bar.setStyleSheet(
-            "QFrame { background-color: #10141a; border: 1px solid #202836; border-radius: 6px; }"
-        )
+        self.filter_bar.setObjectName("onlineFilterBar")
         fb_layout = QHBoxLayout(self.filter_bar)
         fb_layout.setContentsMargins(8, 6, 8, 6)
         fb_layout.setSpacing(8)
@@ -446,10 +444,8 @@ class OnlineBrowserWidget(QWidget):
 
         # Collapsible Favorite Tags Panel (sorted by frequency, default top 10)
         self.tag_panel = QFrame()
+        self.tag_panel.setObjectName("onlineTagPanel")
         self.tag_panel.setVisible(False)
-        self.tag_panel.setStyleSheet(
-            "QFrame { background-color: #10141a; border: 1px solid #242d3a; border-radius: 8px; }"
-        )
         tp_layout = QVBoxLayout(self.tag_panel)
         tp_layout.setContentsMargins(10, 8, 10, 8)
         tp_layout.setSpacing(6)
@@ -498,10 +494,8 @@ class OnlineBrowserWidget(QWidget):
 
         # Centered Artist Homepage Header Banner (shown only in 'artist' mode)
         self.artist_header = QFrame()
+        self.artist_header.setObjectName("onlineArtistHeader")
         self.artist_header.setVisible(False)
-        self.artist_header.setStyleSheet(
-            "QFrame { background-color: #111822; border: 1px solid #263547; border-radius: 10px; }"
-        )
         ah_outer = QHBoxLayout(self.artist_header)
         ah_outer.setContentsMargins(16, 10, 16, 10)
         ah_outer.addStretch()
@@ -578,6 +572,8 @@ class OnlineBrowserWidget(QWidget):
         self.grid_layout.setSpacing(12)
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.scroll.setWidget(self.grid_container)
+        self.grid_container.setAutoFillBackground(False)
+        self.scroll.viewport().setAutoFillBackground(False)
         root.addWidget(self.scroll, 1)
 
         bottom = QHBoxLayout()

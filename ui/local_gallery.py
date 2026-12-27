@@ -22,7 +22,9 @@ from PySide6.QtWidgets import (
 )
 
 import config as _cfg
+from ui.artwork_label import ArtworkLabel
 from ui.image_viewer import ImageViewerDialog
+from ui.music_icons import music_icon
 from workers import UpdateTagsWorker
 
 
@@ -93,11 +95,11 @@ class LocalIllustCard(QFrame):
         layout.setSpacing(6)
 
         # Thumbnail placeholder (instant creation, image loaded asynchronously)
-        self.thumb_lbl = QLabel("加载中…")
+        self.thumb_lbl = ArtworkLabel("加载中…")
         self.thumb_lbl.setFixedSize(200, 178)
         self.thumb_lbl.setAlignment(Qt.AlignCenter)
         self.thumb_lbl.setStyleSheet(
-            "background-color: #19181d; border-radius: 10px; color: #aaa7b0; font-size: 11px;"
+            "background: transparent; border-radius: 10px; color: #aaa7b0; font-size: 11px;"
         )
         if cached_pixmap is not None and not cached_pixmap.isNull():
             self.set_pixmap(cached_pixmap)
@@ -170,7 +172,7 @@ class LocalIllustCard(QFrame):
         if len(tags) > 4:
             tag_str += f" +{len(tags)-4}"
         tag_lbl = QLabel(tag_str or "无标签")
-        tag_lbl.setStyleSheet("color: #ff7893; font-size: 11px;")
+        tag_lbl.setStyleSheet("color: #c0c4d4; font-size: 11px;")
         tag_lbl.setText(
             tag_lbl.fontMetrics().elidedText(tag_lbl.text(), Qt.ElideRight, 198)
         )
@@ -181,7 +183,6 @@ class LocalIllustCard(QFrame):
         self.thumb_lbl.setPixmap(
             pm.scaled(200, 178, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         )
-        self.thumb_lbl.setText("")
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -299,8 +300,8 @@ class LocalGalleryWidget(QWidget):
         splitter = QSplitter(Qt.Horizontal)
 
         tag_panel = QFrame()
+        tag_panel.setObjectName("localTagPanel")
         tag_panel.setFixedWidth(230)
-        tag_panel.setStyleSheet("QFrame { background-color: #10141a; border-radius: 8px; }")
         tag_layout = QVBoxLayout(tag_panel)
         tag_layout.setContentsMargins(10, 10, 10, 10)
         tag_layout.setSpacing(8)
@@ -339,6 +340,8 @@ class LocalGalleryWidget(QWidget):
         self.grid_layout.setSpacing(12)
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.scroll.setWidget(self.grid_container)
+        self.grid_container.setAutoFillBackground(False)
+        self.scroll.viewport().setAutoFillBackground(False)
         right_layout.addWidget(self.scroll, 1)
 
         # Pagination bar
@@ -495,11 +498,26 @@ class LocalGalleryWidget(QWidget):
         self.cards_by_id.clear()
 
         if not self.current_results:
-            empty = QLabel("本地暂无符合条件的图片。\n请先在「自动下载关注画师」或「线上浏览」中下载作品。")
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setStyleSheet("color: #64748b; font-size: 14px; padding: 60px;")
+            self.grid_layout.setAlignment(Qt.AlignCenter)
+            empty = QWidget()
+            empty_layout = QVBoxLayout(empty)
+            empty_layout.setSpacing(10)
+            icon = QLabel()
+            icon.setAlignment(Qt.AlignCenter)
+            icon.setPixmap(music_icon("library", "#c0c4d4").pixmap(36, 36))
+            empty_layout.addWidget(icon)
+            title = QLabel("暂无符合条件的作品")
+            title.setAlignment(Qt.AlignCenter)
+            title.setStyleSheet("color: #f0eff3; font-size: 19px; font-weight: 600;")
+            empty_layout.addWidget(title)
+            hint = QLabel("调整筛选条件，或从在线探索中下载作品。")
+            hint.setAlignment(Qt.AlignCenter)
+            hint.setStyleSheet("color: #b0b0bc; font-size: 13px;")
+            empty_layout.addWidget(hint)
             self.grid_layout.addWidget(empty, 0, 0)
             return
+
+        self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
 
         avail_w = max(240, self.scroll.viewport().width() - 24)
         cols = max(1, avail_w // 232)

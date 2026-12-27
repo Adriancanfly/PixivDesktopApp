@@ -1,5 +1,6 @@
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QMainWindow, QProgressBar, QStackedWidget,
+    QHBoxLayout, QLabel, QProgressBar, QStackedWidget,
     QStatusBar, QVBoxLayout, QWidget,
 )
 
@@ -8,20 +9,26 @@ from config import Config, DB_PATH
 from database import Database
 from providers import create_default_registry
 from source_accounts import SourceAccountConfig
+from ui.appearance_dialog import appearance_options
+from ui.background import BackgroundRenderer
 from ui.download_manager import DownloadManagerWidget
 from ui.local_gallery import LocalGalleryWidget
 from ui.online_browser import OnlineBrowserWidget
 from ui.settings_dialog import SettingsDialog
 from ui.sidebar import NavigationSidebar
+from ui.styles import apply_glass_style
 from ui.update_dialog import CheckGithubUpdateThread, UpdateDialog
+from ui.window_chrome import FramelessMainWindow, WindowTitleBar
 from updater import list_pending_update_zips
 from version import APP_VERSION, UPDATE_GITHUB_REPO
 
 
-class MainWindow(QMainWindow):
+class MainWindow(FramelessMainWindow):
     def __init__(self):
         super().__init__()
         self.config = Config()
+        self.background_renderer = BackgroundRenderer()
+        self._apply_appearance(appearance_options(self.config))
         self.db = Database(DB_PATH)
         self.registry = create_default_registry(proxy=self.config.get("proxy", ""))
         self.pixiv_provider = self.registry.get("pixiv")
@@ -32,18 +39,40 @@ class MainWindow(QMainWindow):
         self._update_check_worker = None
         self._latest_update_info = None
         self.setWindowTitle(f"画廊 · v{APP_VERSION}")
+        self.setMinimumSize(760, 500)
         self.resize(1360, 860)
         self._build_ui()
         self._try_auto_cleanup_cache()
         self._try_auto_login()
         self._try_auto_check_update()
 
+    def _apply_appearance(self, options):
+        self.background_renderer.configure(options)
+        apply_glass_style(options["background_glass"])
+        self.update()
+        return self.background_renderer
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if hasattr(self, "background_renderer"):
+            painter = QPainter(self)
+            self.background_renderer.paint(painter, self.rect())
+
     def _build_ui(self):
         central = QWidget()
+        central.setObjectName("appSurface")
+        central.setMouseTracking(True)
         self.setCentralWidget(central)
-        outer = QHBoxLayout(central)
+        frame = QVBoxLayout(central)
+        frame.setContentsMargins(5, 5, 5, 5)
+        frame.setSpacing(0)
+        self.title_bar = WindowTitleBar(self, APP_VERSION)
+        frame.addWidget(self.title_bar)
+        body = QWidget()
+        outer = QHBoxLayout(body)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
+        frame.addWidget(body, 1)
         self.sidebar = NavigationSidebar(self.registry, self.config, self.source_id)
         outer.addWidget(self.sidebar)
 
@@ -88,6 +117,8 @@ class MainWindow(QMainWindow):
         self.download_page.progress_changed.connect(self._update_status_progress)
 
         status = QStatusBar()
+        status.setMouseTracking(True)
+        status.setSizeGripEnabled(False)
         self.setStatusBar(status)
         self.global_progress = QProgressBar()
         self.global_progress.setFixedWidth(220)
@@ -209,7 +240,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("已恢复上次未完成的 Pixiv 下载任务", 8000)
 
     def _open_settings(self):
-        dialog = SettingsDialog(self.config, self.registry, db=self.db, parent=self)
+        dialog = SettingsDialog(self.config, self.registry, db=self.db, parent=self,
+                                appearance_preview=self._apply_appearance)
         if dialog.exec():
             self.registry.set_proxy_all(self.config.get("proxy", ""))
             self.local_page.refresh_all()
