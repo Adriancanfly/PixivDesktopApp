@@ -1,8 +1,14 @@
 # Pixiv 画廊助手（桌面版）
 
-一款基于 `PySide6` + `pixivpy3` 构建的 Pixiv 桌面端画廊与自动归档工具（当前版本：**v1.14.4**）。支持登录 Pixiv、自动下载关注画师与线上收藏、自动保存与更新 Pixiv 标签、占位图检测修复、多维度本地筛选浏览以及在线浏览，并预留了多站点可扩展架构。
+一款基于 `PySide6` + `pixivpy3` 构建的 Pixiv 桌面端画廊与自动归档工具（当前版本：**v1.15.0**）。支持登录 Pixiv、自动下载关注画师与线上收藏、自动保存与更新 Pixiv 标签、占位图检测修复、多维度本地筛选浏览以及在线浏览，并预留了多站点可扩展架构。
 
 > **⚠️ 重要声明**：本项目为**非官方**桌面客户端，仅供个人学习交流与管理自有收藏/关注作品使用。请遵守 [Pixiv 服务条款](https://www.pixiv.net/terms/)，合理控制请求频率。请勿将本项目用于批量爬取、二次分发他人版权作品或任何违法违规用途。
+
+## v1.15.0 更新内容
+
+- 采用参考 Apple Music 的深色侧栏布局与玫红强调色。
+- 将站点切换与各站点账号入口集中到左侧栏。
+- 增加站点独立登录和自动恢复接口，保留 Pixiv 原有功能。
 
 ## 桌面界面
 
@@ -76,7 +82,7 @@ python main.py
 
 如果你 Fork 本仓库并希望使用内置的 GitHub Releases 在线更新功能：
 1. 修改 [version.py](version.py) 中的 `UPDATE_GITHUB_REPO` 为你自己的 `用户名/仓库名`。
-2. 推送形如 `v1.14.4` 的 Git Tag，仓库内置的 GitHub Actions（`.github/workflows/release.yml`）会自动打包干净的 Release `.zip` 与 `.sha256` 校验文件并发布到 Releases。
+2. 推送形如 `v1.15.0` 的 Git Tag，仓库内置的 GitHub Actions（`.github/workflows/release.yml`）会自动打包干净的 Release `.zip` 与 `.sha256` 校验文件并发布到 Releases。
 
 ## 多站点可扩展架构
 
