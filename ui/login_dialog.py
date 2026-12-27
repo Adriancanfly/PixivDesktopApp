@@ -39,14 +39,19 @@ class LoginDialog(QDialog):
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setSpacing(12)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(14)
+
+        title = QLabel("Pixiv 账号")
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
 
         intro = QLabel(
             "使用官方 OAuth 授权登录，或直接粘贴已有的 Refresh Token。"
             "登录凭证仅保存在本地 data/config.json 中。"
         )
         intro.setWordWrap(True)
-        intro.setStyleSheet("color: #9aa7b8;")
+        intro.setObjectName("pageSubtitle")
         layout.addWidget(intro)
 
         # Proxy row
@@ -108,7 +113,7 @@ class LoginDialog(QDialog):
         layout.addWidget(tabs)
 
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: #4db8ff;")
+        self.status_label.setStyleSheet("color: #ff6684;")
         layout.addWidget(self.status_label)
 
     def _open_oauth_page(self):

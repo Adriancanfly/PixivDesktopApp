@@ -97,7 +97,7 @@ class LocalIllustCard(QFrame):
         self.thumb_lbl.setFixedSize(200, 178)
         self.thumb_lbl.setAlignment(Qt.AlignCenter)
         self.thumb_lbl.setStyleSheet(
-            "background-color: #0e1217; border-radius: 6px; color: #64748b; font-size: 11px;"
+            "background-color: #19181d; border-radius: 10px; color: #aaa7b0; font-size: 11px;"
         )
         if cached_pixmap is not None and not cached_pixmap.isNull():
             self.set_pixmap(cached_pixmap)
@@ -170,7 +170,7 @@ class LocalIllustCard(QFrame):
         if len(tags) > 4:
             tag_str += f" +{len(tags)-4}"
         tag_lbl = QLabel(tag_str or "无标签")
-        tag_lbl.setStyleSheet("color: #4db8ff; font-size: 11px;")
+        tag_lbl.setStyleSheet("color: #ff7893; font-size: 11px;")
         tag_lbl.setText(
             tag_lbl.fontMetrics().elidedText(tag_lbl.text(), Qt.ElideRight, 198)
         )

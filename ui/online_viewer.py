@@ -362,7 +362,7 @@ class OnlineImageViewerDialog(QDialog):
         self.dl_btn.clicked.connect(self._download_work)
         sl.addWidget(self.dl_btn)
 
-        tag_title = QLabel("Pixiv 标签（点击搜索）：")
+        tag_title = QLabel("作品标签（点击搜索）：")
         tag_title.setStyleSheet("font-weight: 600; color: #4db8ff; margin-top: 6px;")
         sl.addWidget(tag_title)
 
@@ -393,10 +393,10 @@ class OnlineImageViewerDialog(QDialog):
         tag_scroll.setWidget(tag_box_w)
         sl.addWidget(tag_scroll, 1)
 
-        open_btn = QPushButton("在浏览器打开 Pixiv")
-        open_btn.clicked.connect(
-            lambda: webbrowser.open(f"https://www.pixiv.net/artworks/{self.illust_id}")
-        )
+        open_btn = QPushButton("在浏览器打开作品")
+        work_url = self.provider.work_url(self.illust_id) if self.provider else ""
+        open_btn.setEnabled(bool(work_url))
+        open_btn.clicked.connect(lambda: webbrowser.open(work_url) if work_url else None)
         sl.addWidget(open_btn)
 
         self.open_dir_btn = QPushButton("打开所在文件夹", self)
@@ -432,7 +432,7 @@ class OnlineImageViewerDialog(QDialog):
 
     def _toggle_bookmark(self):
         if not self.provider or not self.provider.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先登录 Pixiv 后再收藏。")
+            QMessageBox.information(self, "需要登录", "请先登录当前站点后再收藏。")
             return
         self.bookmark_btn.setEnabled(False)
         w = BookmarkToggleWorker(self.provider, self.db, self.illust_id, not self.is_bookmarked)
@@ -454,7 +454,7 @@ class OnlineImageViewerDialog(QDialog):
 
     def _toggle_follow(self):
         if not self.provider or not self.provider.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先登录 Pixiv 后再关注画师。")
+            QMessageBox.information(self, "需要登录", "请先登录当前站点后再关注画师。")
             return
         self.follow_btn.setEnabled(False)
         w = FollowArtistWorker(self.provider, self.db, self.artist_id, not self.is_followed)

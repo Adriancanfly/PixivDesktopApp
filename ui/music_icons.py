@@ -1,0 +1,24 @@
+"""Small vector icons used by the desktop navigation."""
+from PySide6.QtGui import QIcon, QPixmap
+
+
+_PATHS = {
+    "library": '<rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="16" rx="1.5"/><path d="m17 6 3-1 3 14-3 1z"/>',
+    "explore": '<circle cx="12" cy="12" r="9"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5z"/>',
+    "download": '<path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/>',
+    "settings": '<path d="M9.5 3h5l.7 3 2 .9 2.6-1.5 2.5 4.3-2.3 2 .1 2.4 2.2 2-2.5 4.3-2.8-1.3-2 .9-.5 2.5h-5L9 19l-2-.9-2.7 1.4-2.5-4.3 2.3-2-.1-2.4-2.2-2 2.5-4.3L7 6l2-.9z"/><circle cx="12" cy="12" r="3"/>',
+    "account": '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-5 3.6-8 8-8s8 3 8 8"/>',
+    "source": '<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/>',
+    "update": '<path d="M20 8a8.5 8.5 0 1 0 1 7M20 3v5h-5"/>',
+    "brand": '<path d="M4 16 10 5l4 7 3-5 4 9H4z" fill="white" stroke="none"/><circle cx="17" cy="5" r="2" fill="white" stroke="none"/>',
+}
+
+
+def music_icon(name, color="#b7b5bb"):
+    body = _PATHS.get(name, _PATHS["source"])
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24">'
+           f'<g fill="none" stroke="{color}" stroke-width="1.65" stroke-linecap="round" '
+           f'stroke-linejoin="round">{body}</g></svg>')
+    pixmap = QPixmap()
+    pixmap.loadFromData(svg.encode("utf-8"), "SVG")
+    return QIcon(pixmap)

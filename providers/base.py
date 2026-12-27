@@ -70,6 +70,24 @@ class BaseSourceProvider(ABC):
     display_name: str = ""
     base_url: str = ""
 
+    def create_login_dialog(self, account_config, parent=None):
+        """Return a dialog with a logged_in(dict) signal, or None if unsupported.
+
+        The dialog should save credentials through account_config.
+        """
+        return None
+
+    def create_restore_worker(self, account_config):
+        """Return an unstarted worker with finished_ok(dict) and failed(str), or None."""
+        return None
+
+    def work_url(self, illust_id: int) -> str:
+        """Return the public page URL, or an empty string if unavailable."""
+        return ""
+
+    def artist_url(self, artist_id: int) -> str:
+        return ""
+
     @property
     @abstractmethod
     def is_logged_in(self) -> bool:

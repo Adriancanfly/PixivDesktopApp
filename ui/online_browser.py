@@ -99,7 +99,7 @@ class OnlineIllustCard(QFrame):
     bookmark_clicked = Signal(dict)
     open_folder_clicked = Signal(int)
 
-    def __init__(self, illust: dict, already_saved: bool = False, cached_thumb: str = "", parent=None):
+    def __init__(self, illust: dict, already_saved: bool = False, cached_thumb: str = "", parent=None, provider=None):
         super().__init__(parent)
         self.illust = illust
         self.illust_id = illust["illust_id"]
@@ -117,7 +117,7 @@ class OnlineIllustCard(QFrame):
         self.thumb_lbl.setCursor(Qt.PointingHandCursor)
         self.thumb_lbl.setToolTip("点击查看大图")
         self.thumb_lbl.setStyleSheet(
-            "background-color: #0e1217; border-radius: 6px; color: #64748b; font-size: 11px;"
+            "background-color: #19181d; border-radius: 10px; color: #aaa7b0; font-size: 11px;"
         )
         self.thumb_lbl.mousePressEvent = self._on_thumb_click
         if cached_thumb:
@@ -171,7 +171,7 @@ class OnlineIllustCard(QFrame):
         tags = illust.get("tags") or []
         tag_str = " ".join(f"#{t['name']}" for t in tags[:3])
         tag_lbl = QLabel(tag_str or "无标签")
-        tag_lbl.setStyleSheet("color: #4db8ff; font-size: 11px;")
+        tag_lbl.setStyleSheet("color: #ff7893; font-size: 11px;")
         tag_lbl.setText(tag_lbl.fontMetrics().elidedText(tag_lbl.text(), Qt.ElideRight, 202))
         tag_lbl.setToolTip("、".join(t["name"] for t in tags))
         layout.addWidget(tag_lbl)
@@ -209,9 +209,9 @@ class OnlineIllustCard(QFrame):
         open_btn.setFixedSize(48, 28)
         open_btn.setCursor(Qt.PointingHandCursor)
         open_btn.setStyleSheet("padding: 2px 6px; font-size: 12px;")
-        open_btn.clicked.connect(
-            lambda: webbrowser.open(f"https://www.pixiv.net/artworks/{self.illust_id}")
-        )
+        work_url = provider.work_url(self.illust_id) if provider else ""
+        open_btn.setEnabled(bool(work_url))
+        open_btn.clicked.connect(lambda: webbrowser.open(work_url) if work_url else None)
         btn_row.addWidget(open_btn)
         layout.addLayout(btn_row)
 
@@ -362,11 +362,12 @@ class OnlineBrowserWidget(QWidget):
         self.back_btn.clicked.connect(self._go_back)
         nav_bar.addWidget(self.back_btn)
 
-        self.site_combo = QComboBox()
+        self.site_combo = QComboBox(self)
         for p in self.registry.list_all():
             self.site_combo.addItem(f"站点：{p.display_name}", p.source_id)
         self.site_combo.currentIndexChanged.connect(self._on_site_changed)
-        nav_bar.addWidget(self.site_combo)
+        # Site selection is shared with the global sidebar.
+        self.site_combo.hide()
 
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("关注画师新作", "follow")
@@ -397,7 +398,7 @@ class OnlineBrowserWidget(QWidget):
         search_bar.setSpacing(8)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("独立搜索：输入 Pixiv 标签或关键词（回车直接搜索）…")
+        self.search_edit.setPlaceholderText("搜索标签或关键词，按回车搜索")
         self.search_edit.returnPressed.connect(self._do_search)
         search_bar.addWidget(self.search_edit, 1)
 
@@ -527,7 +528,7 @@ class OnlineBrowserWidget(QWidget):
         self.artist_ext_btn = QPushButton("↗")
         self.artist_ext_btn.setFixedSize(26, 26)
         self.artist_ext_btn.setCursor(Qt.PointingHandCursor)
-        self.artist_ext_btn.setToolTip("在浏览器中打开画师 Pixiv 主页原地址")
+        self.artist_ext_btn.setToolTip("在浏览器中打开画师主页")
         self.artist_ext_btn.setStyleSheet(
             "QPushButton { background-color: #1f334a; color: #7dd3fc; border: 1px solid #2f4f73; "
             "border-radius: 13px; font-size: 13px; font-weight: 700; padding: 0; }"
@@ -566,7 +567,7 @@ class OnlineBrowserWidget(QWidget):
         ah_outer.addStretch()
         root.addWidget(self.artist_header)
 
-        self.hint_label = QLabel("切换上方模式或点击搜索即可自动浏览 Pixiv。")
+        self.hint_label = QLabel("选择浏览模式或输入关键词开始探索。登录入口位于左侧账号菜单。")
         self.hint_label.setStyleSheet("color: #9aa7b8; font-size: 12px;")
         root.addWidget(self.hint_label)
 
@@ -596,6 +597,8 @@ class OnlineBrowserWidget(QWidget):
         if provider and provider.is_logged_in:
             self._has_auto_loaded = True
             self.load_feed(reset=True)
+        elif provider:
+            self.hint_label.setText(f"请先在左侧账号菜单登录 {provider.display_name}。")
 
     def _auto_refresh_if_ready(self):
         provider = self.active_provider
@@ -885,8 +888,11 @@ class OnlineBrowserWidget(QWidget):
             self._set_header_avatar(path)
 
     def _open_artist_in_browser(self):
-        if self.current_artist_id:
-            webbrowser.open(f"https://www.pixiv.net/users/{self.current_artist_id}")
+        provider = self.active_provider
+        if self.current_artist_id and provider:
+            url = provider.artist_url(self.current_artist_id)
+            if url:
+                webbrowser.open(url)
 
     def _push_history(self):
         self._nav_history.append(
@@ -924,16 +930,40 @@ class OnlineBrowserWidget(QWidget):
         self._update_artist_header()
         self.load_feed(reset=True)
 
+    def set_source(self, source_id: str):
+        index = self.site_combo.findData(source_id)
+        if index < 0 or index == self.site_combo.currentIndex():
+            return
+        self.site_combo.blockSignals(True)
+        self.site_combo.setCurrentIndex(index)
+        self.site_combo.blockSignals(False)
+        self._on_site_changed()
+
     def _on_site_changed(self):
         self.current_source_id = self.site_combo.currentData()
+        self._feed_gen += 1
+        self._has_auto_loaded = False
         self._nav_history.clear()
         self.back_btn.setVisible(False)
+        self.current_artist_id = None
+        self.current_artist_name = ""
+        self.mode_combo.blockSignals(True)
+        self.mode_combo.setCurrentIndex(0)
+        self.mode_combo.blockSignals(False)
+        self.current_mode = self.mode_combo.currentData()
+        self.rank_combo.setVisible(False)
         self._stop_media_workers()
         self.items.clear()
         self.artists.clear()
         self.next_cursor = None
         self._clear_grid()
         self._update_artist_header()
+        provider = self.active_provider
+        if not provider or not provider.is_logged_in:
+            name = provider.display_name if provider else self.current_source_id
+            self.hint_label.setText(f"请先在左侧账号菜单登录 {name}。")
+            self.go_btn.setEnabled(True)
+            self.more_btn.setEnabled(False)
         self._auto_refresh_if_ready()
 
     def _on_mode_changed(self):
@@ -1027,7 +1057,7 @@ class OnlineBrowserWidget(QWidget):
             worker.start()
             return
 
-        self.hint_label.setText("正在从 Pixiv 加载作品列表…")
+        self.hint_label.setText(f"正在从 {provider.display_name} 加载作品列表…")
         worker = OnlineFeedWorker(
             client=provider,
             mode=self.current_mode,
@@ -1147,6 +1177,7 @@ class OnlineBrowserWidget(QWidget):
                 il,
                 already_saved=already,
                 cached_thumb=str(cached) if cached else "",
+                provider=provider,
             )
             card.download_clicked.connect(self._download_one)
             card.artist_clicked.connect(self.load_artist)

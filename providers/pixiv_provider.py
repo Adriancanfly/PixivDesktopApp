@@ -15,6 +15,23 @@ class PixivProvider(BaseSourceProvider):
     def __init__(self, proxy: str = ""):
         self.client = PixivClient(proxy=proxy)
 
+    def create_login_dialog(self, account_config, parent=None):
+        from ui.login_dialog import LoginDialog
+        return LoginDialog(self.client, account_config, parent)
+
+    def create_restore_worker(self, account_config):
+        from workers import LoginWorker
+        token = (account_config.get("refresh_token", "") or "").strip()
+        if not token:
+            return None
+        return LoginWorker(self.client, token, account_config.get("proxy", ""))
+
+    def work_url(self, illust_id):
+        return f"{self.base_url}/artworks/{int(illust_id)}"
+
+    def artist_url(self, artist_id):
+        return f"{self.base_url}/users/{int(artist_id)}"
+
     @property
     def is_logged_in(self) -> bool:
         return self.client.is_logged_in

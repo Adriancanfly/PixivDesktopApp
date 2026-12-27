@@ -4,6 +4,15 @@
 
 > **⚠️ 重要声明**：本项目为**非官方**桌面客户端，仅供个人学习交流与管理自有收藏/关注作品使用。请遵守 [Pixiv 服务条款](https://www.pixiv.net/terms/)，合理控制请求频率。请勿将本项目用于批量爬取、二次分发他人版权作品或任何违法违规用途。
 
+## 桌面界面
+
+界面采用参考 Apple Music 的深色布局、玫红强调色和圆角作品卡片。
+
+- 左侧导航可进入「本地资料库」「在线探索」「自动下载」，设置与软件更新也位于侧栏。
+- 左上角「站点」菜单切换在线浏览来源，并记住上次选择。
+- 左下角「账号」菜单显示各站点账号与登录入口。Pixiv 支持网页授权和 Refresh Token 登录。
+- 当前已接入 Pixiv。自动下载、本地归档和占位图修复仍使用 Pixiv 流程，新增站点需要实现相应适配。
+
 ## 核心功能
 
 ### 账号与网络
@@ -80,9 +89,17 @@ providers/
 └── registry.py        # 站点注册中心
 ```
 
-接入新网站（例如 Danbooru、Gelbooru、Yande.re、Konachan 等）只需两步：
+为新网站（例如 Danbooru、Gelbooru、Yande.re、Konachan 等）创建适配器的基础步骤如下：
 1. 新建 `providers/<site>_provider.py`，继承 `BaseSourceProvider` 并实现对应方法。
 2. 在 `providers/registry.py` 的 `create_default_registry()` 中调用 `registry.register(...)` 注册即可。
+
+### 侧栏与站点账号
+
+- 左上角的「站点」菜单切换在线浏览来源，选择会在下次启动时保留。
+- 左下角的「账号」菜单列出各站点的登录入口与当前账号。
+- 各 Provider 可实现 `create_login_dialog(account_config, parent)`，返回带有 `logged_in(dict)` 信号的对话框。登录凭证通过传入的配置对象保存。
+- 支持自动恢复登录的 Provider 可实现 `create_restore_worker(account_config)`，返回带有 `finished_ok(dict)` 和 `failed(str)` 信号的未启动线程。公开作品和画师链接可分别通过 `work_url` 和 `artist_url` 提供。
+- Pixiv 保留原有配置字段。其他站点的账号设置保存在 `source_accounts` 下，代理设置共用。当前本地库和自动下载仍按 Pixiv 的 ID 与流程设计，接入其他站点的本地归档前还需为数据库、缓存及下载任务加入站点隔离。
 
 ## 本地数据目录
 
