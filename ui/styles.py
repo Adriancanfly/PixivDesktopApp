@@ -474,6 +474,33 @@ QLabel#headerChip {{
     border-radius: 14px; padding: 6px 14px;
 }}
 
+/* ---- Work cards (square cover + title + artist + heart) ---- */
+QLabel#workCardTitle {{
+    color: #F7F8FC; font-size: 13px; font-weight: 700; background: transparent;
+}}
+QPushButton#workCardArtist {{
+    color: #DCE1EE; font-size: 12px; font-weight: 500; text-align: left;
+    background: transparent; border: none; padding: 0; border-radius: 6px;
+}}
+QPushButton#workCardArtist:hover {{ color: #9BD8FF; background: transparent; }}
+QPushButton#cardHeartBtn {{
+    background: rgba(10, 12, 20, 132);
+    color: #FFFFFF;
+    border: 1px solid rgba(255, 255, 255, 92);
+    border-radius: 14px; padding: 0; margin: 0;
+    font-size: 15px; font-weight: 800;
+}}
+QPushButton#cardHeartBtn:hover {{
+    background: rgba(16, 20, 32, 190);
+    border-color: rgba(255, 255, 255, 155);
+}}
+QPushButton#cardHeartBtn[active="true"] {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 100, 140, 232), stop:1 rgba(255, 45, 95, 208));
+    border-color: rgba(255, 214, 226, 190);
+    color: #FFFFFF;
+}}
+
 /* ---- Labels ---- */
 QLabel[role="dialogTitle"] {{ color: {T}; font-size: 20px; font-weight: 700; }}
 QLabel[role="title"] {{ color: {T}; font-size: 18px; font-weight: 700; }}

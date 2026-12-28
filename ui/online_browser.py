@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui import theme
-from ui.artwork_label import ArtworkLabel
+from ui.artwork_label import ArtworkLabel, AvatarLabel
 from ui.dialogs import error, info
 from ui.liquid_glass import LiquidGlassPanel
 from ui.music_icons import music_icon
@@ -103,21 +103,37 @@ class OnlineIllustCard(LiquidGlassPanel):
     bookmark_clicked = Signal(dict)
     open_folder_clicked = Signal(int)
 
-    def __init__(self, illust: dict, already_saved: bool = False, cached_thumb: str = "", parent=None, provider=None):
+    THUMB_SIZE = 192
+    CARD_WIDTH = 208
+    CARD_HEIGHT = 268
+
+    def __init__(
+        self,
+        illust: dict,
+        already_saved: bool = False,
+        cached_thumb: str = "",
+        parent=None,
+        provider=None,
+        avatar_path: str = "",
+    ):
         super().__init__(
             parent, radius=18, tone="card", blur=14, hoverable=True, object_name="card"
         )
         self.illust = illust
         self.illust_id = illust["illust_id"]
+        self.artist_id = int(illust.get("artist_id", 0) or 0)
         self.is_bookmarked = bool(illust.get("is_bookmarked", False))
-        self.setFixedSize(222, 318)
+        self.already_saved = bool(already_saved)
+        self.setFixedSize(self.CARD_WIDTH, self.CARD_HEIGHT)
+        self.setCursor(Qt.PointingHandCursor)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setContentsMargins(8, 8, 8, 9)
         layout.setSpacing(6)
 
-        self.thumb_lbl = ArtworkLabel("加载缩略图…")
-        self.thumb_lbl.setFixedSize(204, 178)
+        # Square cover thumbnail (non-square images are center-cropped).
+        self.thumb_lbl = ArtworkLabel("加载缩略图…", radius=14)
+        self.thumb_lbl.setFixedSize(self.THUMB_SIZE, self.THUMB_SIZE)
         self.thumb_lbl.setAlignment(Qt.AlignCenter)
         self.thumb_lbl.setCursor(Qt.PointingHandCursor)
         self.thumb_lbl.setToolTip("点击查看大图")
@@ -127,100 +143,61 @@ class OnlineIllustCard(LiquidGlassPanel):
             self.set_thumbnail(cached_thumb)
         layout.addWidget(self.thumb_lbl)
 
-        badge_row = QHBoxLayout()
-        w, h = illust.get("width", 0), illust.get("height", 0)
-        orient_key = "landscape" if w > h else ("portrait" if h > w else "square")
-        o_text = {"landscape": "横图", "portrait": "竖图", "square": "方图"}[orient_key]
-        o_lbl = QLabel(o_text)
-        o_lbl.setProperty("badge", orient_key)
-        badge_row.addWidget(o_lbl)
-        if illust.get("page_count", 1) > 1:
-            p_lbl = QLabel(f"{illust['page_count']}P")
-            p_lbl.setProperty("badge", "pages")
-            badge_row.addWidget(p_lbl)
-        badge_row.addStretch()
-        bm_lbl = QLabel(f"♥ {illust.get('total_bookmarks', 0)}")
-        bm_lbl.setProperty("badge", "count")
-        badge_row.addWidget(bm_lbl)
-        layout.addLayout(badge_row)
-
-        title = illust.get("title", "") or "无标题"
-        title_lbl = QLabel(title)
-        title_lbl.setCursor(Qt.PointingHandCursor)
-        title_lbl.setProperty("role", "cardTitle")
-        title_lbl.setText(title_lbl.fontMetrics().elidedText(title, Qt.ElideRight, 202))
-        title_lbl.setToolTip(title)
-        title_lbl.mousePressEvent = self._on_thumb_click
-        layout.addWidget(title_lbl)
-
-        artist_name = illust.get("artist_name", "")
-        artist_btn = QPushButton(artist_name)
-        artist_btn.setFlat(True)
-        artist_btn.setCursor(Qt.PointingHandCursor)
-        artist_btn.setProperty("variant", "link")
-        artist_btn.clicked.connect(
-            lambda: self.artist_clicked.emit(illust["artist_id"], artist_name)
-        )
-        layout.addWidget(artist_btn)
-
-        tags = illust.get("tags") or []
-        tag_str = " ".join(f"#{t['name']}" for t in tags[:3])
-        tag_lbl = QLabel(tag_str or "无标签")
-        tag_lbl.setProperty("role", "caption")
-        tag_lbl.setText(tag_lbl.fontMetrics().elidedText(tag_lbl.text(), Qt.ElideRight, 202))
-        tag_lbl.setToolTip("、".join(t["name"] for t in tags))
-        layout.addWidget(tag_lbl)
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(4)
-        self.dl_btn = QPushButton("已下载" if already_saved else "下载")
-        self.dl_btn.setFixedHeight(28)
-        self.dl_btn.setProperty("size", "tiny")
-        if not already_saved:
-            self.dl_btn.setObjectName("primaryBtn")
-        self.dl_btn.clicked.connect(lambda: self.download_clicked.emit(self.illust))
-        btn_row.addWidget(self.dl_btn, 1)
-
-        self.folder_btn = QPushButton(self)
-        self.folder_btn.setIcon(self.style().standardIcon(QStyle.SP_DirIcon))
-        self.folder_btn.setFixedSize(30, 28)
-        self.folder_btn.setCursor(Qt.PointingHandCursor)
-        self.folder_btn.setToolTip("打开所在文件夹")
-        self.folder_btn.setProperty("variant", "tool")
-        self.folder_btn.clicked.connect(lambda: self.open_folder_clicked.emit(self.illust_id))
-        btn_row.addWidget(self.folder_btn)
-        if not already_saved:
-            self.folder_btn.hide()
-
-        self.heart_btn = QPushButton()
-        self.heart_btn.setFixedSize(32, 28)
+        # Favorite heart floating on the bottom-right of the square artwork.
+        self.heart_btn = QPushButton(self.thumb_lbl)
+        self.heart_btn.setObjectName("cardHeartBtn")
+        self.heart_btn.setFixedSize(28, 28)
+        self.heart_btn.move(self.THUMB_SIZE - 28 - 7, self.THUMB_SIZE - 28 - 7)
         self.heart_btn.setCursor(Qt.PointingHandCursor)
         self.heart_btn.setToolTip("收藏 / 取消收藏")
-        self._refresh_heart()
         self.heart_btn.clicked.connect(lambda: self.bookmark_clicked.emit(self.illust))
-        btn_row.addWidget(self.heart_btn)
+        self._refresh_heart()
+        self.heart_btn.raise_()
 
-        open_btn = QPushButton("网页")
-        open_btn.setFixedSize(48, 28)
-        open_btn.setCursor(Qt.PointingHandCursor)
-        open_btn.setProperty("size", "tiny")
-        work_url = provider.work_url(self.illust_id) if provider else ""
-        open_btn.setEnabled(bool(work_url))
-        open_btn.clicked.connect(lambda: webbrowser.open(work_url) if work_url else None)
-        btn_row.addWidget(open_btn)
-        layout.addLayout(btn_row)
+        title = illust.get("title", "") or "无标题"
+        self.title_lbl = QLabel(self)
+        self.title_lbl.setObjectName("workCardTitle")
+        self.title_lbl.setFixedHeight(20)
+        self.title_lbl.setToolTip(title)
+        self.title_lbl.setText(
+            self.title_lbl.fontMetrics().elidedText(title, Qt.ElideRight, self.THUMB_SIZE - 2)
+        )
+        layout.addWidget(self.title_lbl)
+
+        artist_name = illust.get("artist_name", "") or "未知画师"
+        artist_row = QHBoxLayout()
+        artist_row.setContentsMargins(0, 0, 0, 0)
+        artist_row.setSpacing(7)
+        self.avatar_lbl = AvatarLabel(artist_name, 22)
+        if avatar_path:
+            self.avatar_lbl.set_avatar(avatar_path)
+        artist_row.addWidget(self.avatar_lbl)
+        self.artist_btn = QPushButton(self)
+        self.artist_btn.setObjectName("workCardArtist")
+        self.artist_btn.setCursor(Qt.PointingHandCursor)
+        self.artist_btn.setFlat(True)
+        self.artist_btn.setToolTip(artist_name)
+        self.artist_btn.setText(
+            self.artist_btn.fontMetrics().elidedText(artist_name, Qt.ElideRight, 160)
+        )
+        self.artist_btn.clicked.connect(
+            lambda: self.artist_clicked.emit(self.artist_id, artist_name)
+        )
+        artist_row.addWidget(self.artist_btn, 1)
+        layout.addLayout(artist_row)
+        layout.addStretch(1)
 
     def _on_thumb_click(self, event):
         if event.button() == Qt.LeftButton:
             self.preview_clicked.emit(self.illust)
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.preview_clicked.emit(self.illust)
+        super().mousePressEvent(event)
+
     def _refresh_heart(self):
-        if self.is_bookmarked:
-            self.heart_btn.setText("♥")
-        else:
-            self.heart_btn.setText("♡")
-        self.heart_btn.setProperty("size", "tiny")
-        theme.set_prop(self.heart_btn, "variant", "pink")
+        self.heart_btn.setText("♥" if self.is_bookmarked else "♡")
         theme.set_prop(self.heart_btn, "active", bool(self.is_bookmarked))
 
     def set_bookmarked(self, state: bool):
@@ -231,15 +208,15 @@ class OnlineIllustCard(LiquidGlassPanel):
     def set_thumbnail(self, path: str):
         pm = QPixmap(path)
         if not pm.isNull():
-            self.thumb_lbl.setPixmap(
-                pm.scaled(204, 178, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            )
+            self.thumb_lbl.setCoverPixmapSize(pm, self.THUMB_SIZE, self.THUMB_SIZE)
+
+    def set_avatar(self, path: str):
+        if path:
+            self.avatar_lbl.set_avatar(path)
 
     def mark_downloaded(self):
-        self.dl_btn.setText("已下载")
-        self.dl_btn.setProperty("downloaded", True)
-        theme.repolish(self.dl_btn)
-        self.folder_btn.setVisible(True)
+        self.already_saved = True
+        self.thumb_lbl.setToolTip("点击查看大图 · 已下载")
 
 
 class OnlineBrowserWidget(QWidget):
@@ -271,12 +248,16 @@ class OnlineBrowserWidget(QWidget):
         self._feed_worker = None
         self._thumb_worker: Optional[ThumbBatchWorker] = None
         self._avatar_worker: Optional[AvatarBatchWorker] = None
+        self._card_avatar_worker: Optional[AvatarBatchWorker] = None
         self._bookmark_sync_worker: Optional[SyncOnlineBookmarksWorker] = None
         self._artist_dl_worker: Optional[DownloadArtistAllWorker] = None
         self.priority_enqueue_cb = None
         self._active_workers: List = []
         self._ordered_cards: List[OnlineIllustCard] = []
         self._ordered_artist_cards: List[ArtistCard] = []
+        self._feed_pages: List[dict] = []
+        self._page_index: int = 0
+        self._page_busy: bool = False
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(100)
@@ -296,6 +277,8 @@ class OnlineBrowserWidget(QWidget):
             self._thumb_worker = None
         if self._avatar_worker is worker:
             self._avatar_worker = None
+        if self._card_avatar_worker is worker:
+            self._card_avatar_worker = None
         if self._feed_worker is worker:
             self._feed_worker = None
         if self._bookmark_sync_worker is worker:
@@ -312,7 +295,7 @@ class OnlineBrowserWidget(QWidget):
             pass
 
     def _stop_media_workers(self):
-        for attr in ("_thumb_worker", "_avatar_worker"):
+        for attr in ("_thumb_worker", "_avatar_worker", "_card_avatar_worker"):
             old = getattr(self, attr, None)
             if old is not None:
                 setattr(self, attr, None)
@@ -618,10 +601,19 @@ class OnlineBrowserWidget(QWidget):
 
         bottom = QHBoxLayout()
         bottom.addStretch()
-        self.more_btn = QPushButton("加载更多")
-        self.more_btn.setEnabled(False)
-        self.more_btn.clicked.connect(lambda: self.load_feed(reset=False))
-        bottom.addWidget(self.more_btn)
+        self.prev_page_btn = QPushButton("← 上一页")
+        self.prev_page_btn.setEnabled(False)
+        self.prev_page_btn.clicked.connect(self._prev_page)
+        bottom.addWidget(self.prev_page_btn)
+        self.page_info_lbl = QLabel("第 1 页")
+        self.page_info_lbl.setProperty("role", "muted")
+        self.page_info_lbl.setContentsMargins(10, 0, 10, 0)
+        self.page_info_lbl.setAlignment(Qt.AlignCenter)
+        bottom.addWidget(self.page_info_lbl)
+        self.next_page_btn = QPushButton("下一页 →")
+        self.next_page_btn.setEnabled(False)
+        self.next_page_btn.clicked.connect(self._next_page)
+        bottom.addWidget(self.next_page_btn)
         bottom.addStretch()
         root.addLayout(bottom)
 
@@ -906,55 +898,169 @@ class OnlineBrowserWidget(QWidget):
         return True
 
     def _rerender_filtered_items(self):
+        self._render_page_cards(reset_scroll=False)
+
+    def _update_pagination_controls(self):
+        self.page_info_lbl.setText(f"第 {self._page_index + 1} 页")
+        self.prev_page_btn.setEnabled(self._page_index > 0 and not self._page_busy)
+        has_cached_next = (self._page_index + 1) < len(self._feed_pages)
+        page = self._feed_pages[self._page_index] if 0 <= self._page_index < len(self._feed_pages) else {}
+        can_fetch_next = bool(page.get("next_cursor"))
+        self.next_page_btn.setEnabled((has_cached_next or can_fetch_next) and not self._page_busy)
+        self.go_btn.setEnabled(not self._page_busy)
+
+    def _show_empty_grid(self, text: str):
+        self.grid_layout.setAlignment(Qt.AlignCenter)
+        empty = QWidget()
+        empty_layout = QVBoxLayout(empty)
+        empty_layout.setSpacing(10)
+        icon = QLabel()
+        icon.setAlignment(Qt.AlignCenter)
+        icon.setPixmap(music_icon("explore", "#c8cddc").pixmap(36, 36))
+        empty_layout.addWidget(icon)
+        title = QLabel(text)
+        title.setAlignment(Qt.AlignCenter)
+        title.setProperty("role", "emptyTitle")
+        empty_layout.addWidget(title)
+        hint = QLabel("可以切换浏览模式、翻页或调整标签过滤。")
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setProperty("role", "emptyHint")
+        empty_layout.addWidget(hint)
+        self.grid_layout.addWidget(empty, 0, 0)
+
+    def _render_page_cards(self, reset_scroll: bool = False):
+        provider = self.active_provider
         inc_tokens = _split_tag_tokens(self.include_filter_edit.text())
         exc_tokens = _split_tag_tokens(self.exclude_filter_edit.text())
         filtered = [it for it in self.items if self._matches_tag_filter(it, inc_tokens, exc_tokens)]
-        scroll_val = self.scroll.verticalScrollBar().value()
+        scroll_val = 0 if reset_scroll else self.scroll.verticalScrollBar().value()
+        self._stop_media_workers()
         self._clear_grid()
+        self._update_pagination_controls()
 
-        prefix = f"画师：{self.current_artist_name} · " if self.current_mode == "artist" and self.current_artist_name else ""
-        if self.current_mode == "search":
+        prefix = ""
+        if self.current_mode == "artist" and self.current_artist_name:
+            prefix = f"画师：{self.current_artist_name} · "
+        elif self.current_mode == "search":
             prefix = f"搜索「{self.search_edit.text().strip()}」· "
+        page_no = self._page_index + 1
         if inc_tokens or exc_tokens:
             self.hint_label.setText(
-                f"{prefix}已加载 {len(self.items)} 件，过滤后显示 {len(filtered)} 件（点击图片查看大图）"
+                f"{prefix}第 {page_no} 页 · 本页 {len(self.items)} 件，过滤后显示 {len(filtered)} 件（点击图片查看大图）"
             )
         else:
-            self.hint_label.setText(f"{prefix}已加载 {len(self.items)} 件在线作品（点击图片查看大图）")
+            self.hint_label.setText(
+                f"{prefix}第 {page_no} 页 · 本页 {len(filtered)} 件在线作品（点击图片查看大图）"
+            )
 
+        if not filtered:
+            self._show_empty_grid("本页没有符合条件的在线作品")
+            return
+
+        self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         avail_w = max(240, self.scroll.viewport().width() - 24)
-        cols = max(1, avail_w // 234)
-        provider = self.active_provider
-        need_fetch = []
+        cols = max(1, avail_w // 222)
+        need_thumbs = []
+        need_avatars = {}
         for idx, il in enumerate(filtered):
             iid = il["illust_id"]
             already = self.db.has_image(iid, 0) is not None
             cached = provider.get_cached_thumb_path(iid) if provider else None
+            aid = int(il.get("artist_id", 0) or 0)
+            avatar_path = None
+            if provider and aid:
+                try:
+                    avatar_path = provider.get_cached_avatar_path(aid)
+                except Exception:
+                    avatar_path = None
             card = OnlineIllustCard(
                 il,
                 already_saved=already,
                 cached_thumb=str(cached) if cached else "",
                 provider=provider,
+                avatar_path=str(avatar_path) if avatar_path else "",
             )
-            card.download_clicked.connect(self._download_one)
             card.artist_clicked.connect(self.load_artist)
             card.preview_clicked.connect(self._open_preview)
             card.bookmark_clicked.connect(self._toggle_card_bookmark)
-            card.open_folder_clicked.connect(self._open_illust_folder)
             self.cards[iid] = card
             self._ordered_cards.append(card)
             self.grid_layout.addWidget(card, idx // cols, idx % cols)
             if not cached:
-                need_fetch.append(il)
+                need_thumbs.append(il)
+            if aid and not avatar_path and aid not in need_avatars:
+                need_avatars[aid] = il.get("artist_avatar_url") or ""
 
-        if need_fetch:
-            gen = self._feed_gen
-            tworker = ThumbBatchWorker(provider, need_fetch, max_workers=6)
+        gen = self._feed_gen
+        if need_thumbs and provider:
+            tworker = ThumbBatchWorker(provider, need_thumbs, max_workers=6)
             self._thumb_worker = tworker
             self._track_worker(tworker)
             tworker.thumb_ready.connect(lambda iid, path, g=gen: self._on_thumb_ready(g, iid, path))
             tworker.start()
-        if scroll_val > 0:
+        if need_avatars and provider:
+            artists = [{"artist_id": aid, "avatar_url": url} for aid, url in need_avatars.items()]
+            aworker = AvatarBatchWorker(provider, artists, max_workers=4)
+            self._card_avatar_worker = aworker
+            self._track_worker(aworker)
+            aworker.avatar_ready.connect(
+                lambda aid, path, g=gen: self._on_card_avatar_ready(g, aid, path)
+            )
+            aworker.start()
+        if reset_scroll:
+            QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
+        elif scroll_val > 0:
+            QTimer.singleShot(0, lambda v=scroll_val: self.scroll.verticalScrollBar().setValue(v))
+
+    def _on_card_avatar_ready(self, gen: int, artist_id: int, path: str):
+        if gen != self._feed_gen:
+            return
+        for card in list(self.cards.values()):
+            try:
+                if card.artist_id == artist_id:
+                    card.set_avatar(path)
+            except RuntimeError:
+                pass
+
+    def _render_artists_page(self, reset_scroll: bool = False):
+        provider = self.active_provider
+        scroll_val = 0 if reset_scroll else self.scroll.verticalScrollBar().value()
+        self._stop_media_workers()
+        self._clear_grid()
+        self._update_pagination_controls()
+        artists = list(self.artists)
+        page_no = self._page_index + 1
+        self.hint_label.setText(
+            f"第 {page_no} 页 · 本页 {len(artists)} 位关注画师（点击卡片查看其作品）"
+        )
+        if not artists:
+            self._show_empty_grid("本页没有关注画师")
+            return
+        self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        avail_w = max(240, self.scroll.viewport().width() - 24)
+        cols = max(1, avail_w // 224)
+        need_avatars = []
+        for idx, a in enumerate(artists):
+            card = ArtistCard(a)
+            card.clicked.connect(self.load_artist)
+            cached = provider.get_cached_avatar_path(a["artist_id"]) if provider else None
+            if cached:
+                card.set_avatar(str(cached))
+            else:
+                need_avatars.append({"artist_id": a["artist_id"], "avatar_url": a.get("avatar_url") or ""})
+            self.artist_cards[a["artist_id"]] = card
+            self._ordered_artist_cards.append(card)
+            self.grid_layout.addWidget(card, idx // cols, idx % cols)
+        if need_avatars and provider:
+            gen = self._feed_gen
+            aw = AvatarBatchWorker(provider, need_avatars, max_workers=6)
+            self._avatar_worker = aw
+            self._track_worker(aw)
+            aw.avatar_ready.connect(lambda aid, path, g=gen: self._on_avatar_ready(g, aid, path))
+            aw.start()
+        if reset_scroll:
+            QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
+        elif scroll_val > 0:
             QTimer.singleShot(0, lambda v=scroll_val: self.scroll.verticalScrollBar().setValue(v))
 
     def _update_artist_header(self, fallback_avatar_url: str = ""):
@@ -1093,6 +1199,9 @@ class OnlineBrowserWidget(QWidget):
         self.items.clear()
         self.artists.clear()
         self.next_cursor = None
+        self._feed_pages = []
+        self._page_index = 0
+        self._page_busy = False
         self._clear_grid()
         self._update_artist_header()
         provider = self.active_provider
@@ -1100,7 +1209,7 @@ class OnlineBrowserWidget(QWidget):
             name = provider.display_name if provider else self.current_source_id
             self.hint_label.setText(f"请先在左侧账号菜单登录 {name}。")
             self.go_btn.setEnabled(True)
-            self.more_btn.setEnabled(False)
+            self._update_pagination_controls()
         self._auto_refresh_if_ready()
 
     def _on_mode_changed(self):
@@ -1179,84 +1288,120 @@ class OnlineBrowserWidget(QWidget):
         QTimer.singleShot(0, lambda: self.load_feed(reset=True))
 
     def load_feed(self, reset: bool = True):
+        if not reset:
+            # Kept for backwards compatibility: "load more" is now paging.
+            self._next_page()
+            return
         provider = self.active_provider
         if not provider or not provider.is_logged_in:
             return
-
-        if reset:
-            self._feed_gen += 1
-            self._stop_media_workers()
-            self.items.clear()
-            self.artists.clear()
-            self.next_cursor = None
-            self._clear_grid()
-
+        self._feed_gen += 1
+        self._stop_media_workers()
+        self.items.clear()
+        self.artists.clear()
+        self.next_cursor = None
+        self._feed_pages = []
+        self._page_index = 0
+        self._page_busy = True
+        self._clear_grid()
         self._update_artist_header()
-        gen = self._feed_gen
         self.go_btn.setEnabled(False)
-        self.more_btn.setEnabled(False)
-
+        self._update_pagination_controls()
         if self.current_mode == "following_artists":
             self.hint_label.setText("正在加载已关注的画师列表…")
+        else:
+            self.hint_label.setText(f"正在从 {provider.display_name} 加载作品列表…")
+        self._fetch_feed_page(self._feed_gen, 0, None)
+
+    def _fetch_feed_page(self, gen: int, page_index: int, cursor: Optional[dict]):
+        provider = self.active_provider
+        if not provider or not provider.is_logged_in:
+            return
+        if self.current_mode == "following_artists":
             worker = FollowingArtistsPageWorker(
                 provider=provider,
                 restrict="public",
-                next_qs=None if reset else self.next_cursor,
+                next_qs=cursor,
             )
             self._feed_worker = worker
             self._track_worker(worker)
             worker.finished_ok.connect(
-                lambda arts, nc, g=gen, r=reset: self._on_artists_ok(g, arts, nc, r)
+                lambda arts, nc, g=gen, pi=page_index: self._on_artists_page_ok(g, pi, arts, nc)
             )
             worker.failed.connect(lambda err, g=gen: self._on_feed_failed(g, err))
             worker.start()
             return
-
-        self.hint_label.setText(f"正在从 {provider.display_name} 加载作品列表…")
         worker = OnlineFeedWorker(
             client=provider,
             mode=self.current_mode,
             keyword=self.search_edit.text().strip(),
             ranking_mode=self.rank_combo.currentData() or "day",
             artist_id=self.current_artist_id,
-            next_qs=None if reset else self.next_cursor,
+            next_qs=cursor,
         )
         self._feed_worker = worker
         self._track_worker(worker)
         worker.finished_ok.connect(
-            lambda illusts, next_c, g=gen, r=reset: self._on_feed_ok(g, illusts, next_c, r)
+            lambda illusts, next_c, g=gen, pi=page_index: self._on_feed_page_ok(g, pi, illusts, next_c)
         )
         worker.failed.connect(lambda err, g=gen: self._on_feed_failed(g, err))
         worker.start()
 
-    def _on_artists_ok(self, gen: int, artists: list, next_cursor, _reset: bool):
+    def _show_page(self, page_index: int):
+        if page_index < 0 or page_index >= len(self._feed_pages):
+            return
+        self._page_index = page_index
+        self._page_busy = False
+        page = self._feed_pages[page_index]
+        self.next_cursor = page.get("next_cursor")
+        if self.current_mode == "following_artists":
+            self.artists = list(page.get("artists") or [])
+            self.items = []
+            self._render_artists_page(reset_scroll=True)
+        else:
+            self.items = list(page.get("items") or [])
+            self.artists = []
+            self._render_page_cards(reset_scroll=True)
+
+    def _prev_page(self):
+        if self._page_busy or self._page_index <= 0:
+            return
+        self._show_page(self._page_index - 1)
+
+    def _next_page(self):
+        if self._page_busy:
+            return
+        next_index = self._page_index + 1
+        if next_index < len(self._feed_pages):
+            self._show_page(next_index)
+            return
+        if not (0 <= self._page_index < len(self._feed_pages)):
+            return
+        cursor = self._feed_pages[self._page_index].get("next_cursor")
+        if not cursor:
+            return
+        self._page_busy = True
+        self._update_pagination_controls()
+        self.hint_label.setText(f"正在加载第 {next_index + 1} 页…")
+        self._fetch_feed_page(self._feed_gen, next_index, cursor)
+
+    def _on_artists_page_ok(self, gen: int, page_index: int, artists: list, next_cursor):
         if gen != self._feed_gen:
             return
-        self.go_btn.setEnabled(True)
-        self.next_cursor = next_cursor
-        self.more_btn.setEnabled(bool(next_cursor))
-        existing_ids = {a["artist_id"] for a in self.artists}
-        new_artists = [a for a in artists if a["artist_id"] not in existing_ids]
-        start_idx = len(self.artists)
-        self.artists.extend(new_artists)
-        self.hint_label.setText(f"已加载 {len(self.artists)} 位关注画师（点击卡片查看其作品）")
-
-        avail_w = max(240, self.scroll.viewport().width() - 24)
-        cols = max(1, avail_w // 224)
-        for offset, a in enumerate(new_artists):
-            idx = start_idx + offset
-            card = ArtistCard(a)
-            card.clicked.connect(self.load_artist)
-            self.artist_cards[a["artist_id"]] = card
-            self._ordered_artist_cards.append(card)
-            self.grid_layout.addWidget(card, idx // cols, idx % cols)
-
-        if new_artists:
-            aw = AvatarBatchWorker(self.active_provider, new_artists, max_workers=6)
-            self._avatar_worker = aw
-            self._track_worker(aw)
-            aw.avatar_ready.connect(lambda aid, path, g=gen: self._on_avatar_ready(g, aid, path))
-            aw.start()
+        seen = set()
+        unique = []
+        for a in artists or []:
+            aid = a.get("artist_id")
+            if aid in seen:
+                continue
+            seen.add(aid)
+            unique.append(a)
+        page = {"artists": unique, "next_cursor": next_cursor}
+        if page_index < len(self._feed_pages):
+            self._feed_pages[page_index] = page
+        else:
+            self._feed_pages.append(page)
+        self._show_page(page_index)
 
     def _on_avatar_ready(self, gen: int, artist_id: int, path: str):
         if gen != self._feed_gen:
@@ -1268,23 +1413,20 @@ class OnlineBrowserWidget(QWidget):
             except RuntimeError:
                 pass
 
-    def _on_feed_ok(self, gen: int, illusts: list, next_cursor, _reset: bool):
+    def _on_feed_page_ok(self, gen: int, page_index: int, illusts: list, next_cursor):
         if gen != self._feed_gen:
             return
-        self.go_btn.setEnabled(True)
-        self.next_cursor = next_cursor
-        self.more_btn.setEnabled(bool(next_cursor))
-        existing_ids = {i["illust_id"] for i in self.items}
-        new_items = [i for i in illusts if i["illust_id"] not in existing_ids]
-        self.items.extend(new_items)
-        if self.current_mode == "bookmarks" and new_items:
-            self.db.upsert_online_bookmarks_batch(new_items)
-            if self.tag_panel.isVisible():
-                self._populate_fav_tags()
-
+        items = list(illusts or [])
+        page = {"items": items, "next_cursor": next_cursor}
+        if page_index < len(self._feed_pages):
+            self._feed_pages[page_index] = page
+        else:
+            self._feed_pages.append(page)
+        if self.current_mode == "bookmarks" and items:
+            self.db.upsert_online_bookmarks_batch(items)
         # If we just entered artist mode and didn't have a cached avatar yet, grab it from the first work
-        if self.current_mode == "artist" and new_items:
-            first = new_items[0]
+        if self.current_mode == "artist" and items:
+            first = items[0]
             if not self.current_artist_name and first.get("artist_name"):
                 self.current_artist_name = first["artist_name"]
                 self.artist_name_lbl.setText(self.current_artist_name)
@@ -1295,66 +1437,21 @@ class OnlineBrowserWidget(QWidget):
                 self._refresh_header_follow_btn()
             if first.get("artist_avatar_url") and self.artist_avatar_lbl.pixmap() is None:
                 self._update_artist_header(fallback_avatar_url=first["artist_avatar_url"])
-
         if self.current_mode == "artist":
             if self.tag_panel.isVisible():
                 self._populate_fav_tags()
             else:
                 self._refresh_tool_buttons()
-
-        inc_tokens = _split_tag_tokens(self.include_filter_edit.text())
-        exc_tokens = _split_tag_tokens(self.exclude_filter_edit.text())
-        append_items = [il for il in new_items if self._matches_tag_filter(il, inc_tokens, exc_tokens)]
-
-        start_idx = len(self.cards)
-        prefix = f"画师：{self.current_artist_name} · " if self.current_mode == "artist" and self.current_artist_name else ""
-        if self.current_mode == "search":
-            prefix = f"搜索「{self.search_edit.text().strip()}」· "
-        total_shown = start_idx + len(append_items)
-        if inc_tokens or exc_tokens:
-            self.hint_label.setText(
-                f"{prefix}已加载 {len(self.items)} 件，过滤后显示 {total_shown} 件（点击图片查看大图）"
-            )
-        else:
-            self.hint_label.setText(f"{prefix}已加载 {len(self.items)} 件在线作品（点击图片查看大图）")
-
-        avail_w = max(240, self.scroll.viewport().width() - 24)
-        cols = max(1, avail_w // 234)
-        provider = self.active_provider
-        need_fetch = []
-        for offset, il in enumerate(append_items):
-            idx = start_idx + offset
-            iid = il["illust_id"]
-            already = self.db.has_image(iid, 0) is not None
-            cached = provider.get_cached_thumb_path(iid) if provider else None
-            card = OnlineIllustCard(
-                il,
-                already_saved=already,
-                cached_thumb=str(cached) if cached else "",
-                provider=provider,
-            )
-            card.download_clicked.connect(self._download_one)
-            card.artist_clicked.connect(self.load_artist)
-            card.preview_clicked.connect(self._open_preview)
-            card.bookmark_clicked.connect(self._toggle_card_bookmark)
-            card.open_folder_clicked.connect(self._open_illust_folder)
-            self.cards[iid] = card
-            self._ordered_cards.append(card)
-            self.grid_layout.addWidget(card, idx // cols, idx % cols)
-            if not cached:
-                need_fetch.append(il)
-
-        if need_fetch:
-            tworker = ThumbBatchWorker(provider, need_fetch, max_workers=6)
-            self._thumb_worker = tworker
-            self._track_worker(tworker)
-            tworker.thumb_ready.connect(lambda iid, path, g=gen: self._on_thumb_ready(g, iid, path))
-            tworker.start()
+        if self.tag_panel.isVisible():
+            self._populate_fav_tags()
+        self._show_page(page_index)
 
     def _on_feed_failed(self, gen: int, err: str):
         if gen != self._feed_gen:
             return
         self.go_btn.setEnabled(True)
+        self._page_busy = False
+        self._update_pagination_controls()
         self.hint_label.setText(f"加载失败：{err}")
         error(self, "在线浏览失败", err)
 
@@ -1400,10 +1497,14 @@ class OnlineBrowserWidget(QWidget):
             except RuntimeError:
                 pass
         matched = None
-        for it in self.items:
-            if it["illust_id"] == illust_id:
+        candidates = list(self.items)
+        for pg in self._feed_pages:
+            candidates.extend(pg.get("items") or [])
+        for it in candidates:
+            if it.get("illust_id") == illust_id:
                 it["is_bookmarked"] = new_state
-                matched = it
+                if matched is None:
+                    matched = it
         if new_state:
             if matched is not None:
                 self.db.upsert_online_bookmark(illust_id, matched.get("tags") or [])
@@ -1636,7 +1737,7 @@ class OnlineBrowserWidget(QWidget):
                 cell_w = 224
             else:
                 widgets = self._ordered_cards
-                cell_w = 234
+                cell_w = 222
             if not widgets:
                 return
             cols = max(1, avail_w // cell_w)

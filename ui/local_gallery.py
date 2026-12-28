@@ -22,12 +22,12 @@ from PySide6.QtWidgets import (
 
 import config as _cfg
 from ui import theme
-from ui.artwork_label import ArtworkLabel
+from ui.artwork_label import ArtworkLabel, AvatarLabel
 from ui.dialogs import ask, error, info, success
 from ui.image_viewer import ImageViewerDialog
 from ui.liquid_glass import LiquidGlassPanel
 from ui.music_icons import music_icon
-from workers import UpdateTagsWorker
+from workers import AvatarBatchWorker, BookmarkToggleWorker, UpdateTagsWorker
 
 
 
@@ -84,97 +84,96 @@ class _LocalThumbTask(QRunnable):
 
 class LocalIllustCard(LiquidGlassPanel):
     clicked = Signal(int)
+    bookmark_clicked = Signal(int, bool)
+    artist_clicked = Signal(int, str)
+
+    THUMB_SIZE = 192
+    CARD_WIDTH = 208
+    CARD_HEIGHT = 268
 
     def __init__(self, illust: dict, cached_pixmap: Optional[QPixmap] = None, parent=None):
         super().__init__(
             parent, radius=18, tone="card", blur=14, hoverable=True, object_name="card"
         )
         self.illust_id = illust["illust_id"]
-        self.setFixedSize(218, 286)
+        self.artist_id = int(illust.get("artist_id", 0) or 0)
+        self.artist_name = illust.get("artist_name", "") or "未知画师"
+        self.is_bookmarked = bool(illust.get("is_bookmarked", 0))
+        self.setFixedSize(self.CARD_WIDTH, self.CARD_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setContentsMargins(8, 8, 8, 9)
         layout.setSpacing(6)
 
-        # Thumbnail placeholder (instant creation, image loaded asynchronously)
-        self.thumb_lbl = ArtworkLabel("加载中…")
-        self.thumb_lbl.setFixedSize(200, 178)
+        # Square cover thumbnail (non-square images are center-cropped).
+        self.thumb_lbl = ArtworkLabel("加载中…", radius=14)
+        self.thumb_lbl.setFixedSize(self.THUMB_SIZE, self.THUMB_SIZE)
         self.thumb_lbl.setAlignment(Qt.AlignCenter)
         self.thumb_lbl.setProperty("role", "hint")
         if cached_pixmap is not None and not cached_pixmap.isNull():
             self.set_pixmap(cached_pixmap)
         layout.addWidget(self.thumb_lbl)
 
-        # Badges row
-        badge_row = QHBoxLayout()
-        badge_row.setSpacing(5)
-        orient_key = illust.get("orientation", "unknown")
-        if orient_key not in ORIENT_BADGE:
-            orient_key = "unknown"
-        orient_lbl = QLabel(ORIENT_BADGE[orient_key])
-        orient_lbl.setProperty("badge", orient_key)
-        badge_row.addWidget(orient_lbl)
+        # Favorite heart floating on the bottom-right of the square artwork.
+        self.heart_btn = QPushButton(self.thumb_lbl)
+        self.heart_btn.setObjectName("cardHeartBtn")
+        self.heart_btn.setFixedSize(28, 28)
+        self.heart_btn.move(self.THUMB_SIZE - 28 - 7, self.THUMB_SIZE - 28 - 7)
+        self.heart_btn.setCursor(Qt.PointingHandCursor)
+        self.heart_btn.setToolTip("收藏 / 取消收藏")
+        self.heart_btn.clicked.connect(
+            lambda: self.bookmark_clicked.emit(self.illust_id, not self.is_bookmarked)
+        )
+        self._refresh_heart()
+        self.heart_btn.raise_()
 
-        page_count = int(illust.get("page_count", 1) or 1)
-        if page_count > 1:
-            p_lbl = QLabel(f"{page_count}P")
-            p_lbl.setProperty("badge", "pages")
-            badge_row.addWidget(p_lbl)
-
-        if illust.get("x_restrict", 0) > 0:
-            r_lbl = QLabel("R-18")
-            r_lbl.setProperty("badge", "r18")
-            badge_row.addWidget(r_lbl)
-
-        if illust.get("is_bookmarked", 0):
-            h_lbl = QLabel("♥")
-            h_lbl.setProperty("badge", "heart")
-            h_lbl.setToolTip("已收藏")
-            badge_row.addWidget(h_lbl)
-
-        badge_row.addStretch()
-        id_lbl = QLabel(f"#{self.illust_id}")
-        id_lbl.setProperty("badge", "id")
-        badge_row.addWidget(id_lbl)
-        layout.addLayout(badge_row)
-
-        # Title
+        # Title (single line, elided).
         title = illust.get("title", "") or "无标题"
-        title_lbl = QLabel(title)
-        title_lbl.setProperty("role", "cardTitle")
-        title_lbl.setMaximumWidth(200)
-        elided_title = title_lbl.fontMetrics().elidedText(title, Qt.ElideRight, 198)
-        title_lbl.setText(elided_title)
-        title_lbl.setToolTip(title)
-        layout.addWidget(title_lbl)
-
-        # Artist
-        artist = illust.get("artist_name", "")
-        artist_lbl = QLabel(artist)
-        artist_lbl.setProperty("role", "hint")
-        artist_lbl.setText(
-            artist_lbl.fontMetrics().elidedText(artist, Qt.ElideRight, 198)
+        self.title_lbl = QLabel(self)
+        self.title_lbl.setObjectName("workCardTitle")
+        self.title_lbl.setFixedHeight(20)
+        self.title_lbl.setToolTip(title)
+        self.title_lbl.setText(
+            self.title_lbl.fontMetrics().elidedText(title, Qt.ElideRight, self.THUMB_SIZE - 2)
         )
-        layout.addWidget(artist_lbl)
+        layout.addWidget(self.title_lbl)
 
-        # Tags preview
-        tags = illust.get("tags") or []
-        tag_str = " ".join(f"#{t['name']}" for t in tags[:4])
-        if len(tags) > 4:
-            tag_str += f" +{len(tags)-4}"
-        tag_lbl = QLabel(tag_str or "无标签")
-        tag_lbl.setProperty("role", "caption")
-        tag_lbl.setText(
-            tag_lbl.fontMetrics().elidedText(tag_lbl.text(), Qt.ElideRight, 198)
+        # Artist row: round avatar + clickable artist name.
+        artist_row = QHBoxLayout()
+        artist_row.setContentsMargins(0, 0, 0, 0)
+        artist_row.setSpacing(7)
+        self.avatar_lbl = AvatarLabel(self.artist_name, 22)
+        artist_row.addWidget(self.avatar_lbl)
+        self.artist_btn = QPushButton(self)
+        self.artist_btn.setObjectName("workCardArtist")
+        self.artist_btn.setCursor(Qt.PointingHandCursor)
+        self.artist_btn.setFlat(True)
+        self.artist_btn.setToolTip(self.artist_name)
+        self.artist_btn.setText(
+            self.artist_btn.fontMetrics().elidedText(self.artist_name, Qt.ElideRight, 160)
         )
-        tag_lbl.setToolTip("、".join(t["name"] for t in tags))
-        layout.addWidget(tag_lbl)
+        self.artist_btn.clicked.connect(
+            lambda: self.artist_clicked.emit(self.artist_id, self.artist_name)
+        )
+        artist_row.addWidget(self.artist_btn, 1)
+        layout.addLayout(artist_row)
+        layout.addStretch(1)
+
+    def _refresh_heart(self):
+        self.heart_btn.setText("♥" if self.is_bookmarked else "♡")
+        theme.set_prop(self.heart_btn, "active", bool(self.is_bookmarked))
+
+    def set_bookmarked(self, state: bool):
+        self.is_bookmarked = bool(state)
+        self._refresh_heart()
+
+    def set_avatar(self, path: str):
+        if path:
+            self.avatar_lbl.set_avatar(path)
 
     def set_pixmap(self, pm: QPixmap):
-        self.thumb_lbl.setPixmap(
-            pm.scaled(200, 178, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        )
+        self.thumb_lbl.setCoverPixmapSize(pm, self.THUMB_SIZE, self.THUMB_SIZE)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -202,6 +201,8 @@ class LocalGalleryWidget(QWidget):
         self._mem_cache: "OrderedDict[int, QPixmap]" = OrderedDict()
         self._gen_id = 0
         self._tag_worker: Optional[UpdateTagsWorker] = None
+        self._avatar_worker: Optional[AvatarBatchWorker] = None
+        self._bookmark_workers: List[BookmarkToggleWorker] = []
 
         # Multithreaded thumbnail pool (uses up to 6 worker threads)
         self._pool = QThreadPool(self)
@@ -499,6 +500,13 @@ class LocalGalleryWidget(QWidget):
         self._gen_id += 1
         current_gen = self._gen_id
         self._pool.clear()
+        old_avatar_worker = self._avatar_worker
+        self._avatar_worker = None
+        if old_avatar_worker is not None:
+            try:
+                old_avatar_worker.stop()
+            except RuntimeError:
+                pass
 
         while self.grid_layout.count():
             item = self.grid_layout.takeAt(0)
@@ -531,7 +539,8 @@ class LocalGalleryWidget(QWidget):
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
 
         avail_w = max(240, self.scroll.viewport().width() - 24)
-        cols = max(1, avail_w // 232)
+        cols = max(1, avail_w // 222)
+        need_avatars: Dict[int, str] = {}
 
         for idx, il in enumerate(self.current_results):
             iid = il["illust_id"]
@@ -540,6 +549,19 @@ class LocalGalleryWidget(QWidget):
                 self._mem_cache.move_to_end(iid)
             card = LocalIllustCard(il, cached_pixmap=cached_pm)
             card.clicked.connect(self._open_viewer)
+            card.bookmark_clicked.connect(self._toggle_local_bookmark)
+            card.artist_clicked.connect(lambda aid, name: self.open_artist_online.emit(aid, name))
+            aid = card.artist_id
+            avatar_path = None
+            if self.client is not None and aid:
+                try:
+                    avatar_path = self.client.get_cached_avatar_path(aid)
+                except Exception:
+                    avatar_path = None
+            if avatar_path:
+                card.set_avatar(str(avatar_path))
+            elif aid and aid not in need_avatars:
+                need_avatars[aid] = card.artist_name
             self.card_widgets.append(card)
             self.cards_by_id[iid] = card
             self.grid_layout.addWidget(card, idx // cols, idx % cols)
@@ -547,6 +569,63 @@ class LocalGalleryWidget(QWidget):
             if cached_pm is None and il.get("cover_path"):
                 task = _LocalThumbTask(current_gen, iid, il["cover_path"], self._thumb_signals)
                 self._pool.start(task)
+
+        if need_avatars and self.client is not None:
+            artists = [
+                {"artist_id": aid, "avatar_url": "", "name": name}
+                for aid, name in need_avatars.items()
+            ]
+            worker = AvatarBatchWorker(self.client, artists, max_workers=4)
+            self._avatar_worker = worker
+            worker.avatar_ready.connect(
+                lambda aid, path, g=current_gen: self._on_avatar_loaded(g, aid, path)
+            )
+            worker.start()
+
+    def _on_avatar_loaded(self, gen_id: int, artist_id: int, path: str):
+        if gen_id != self._gen_id:
+            return
+        for card in self.card_widgets:
+            try:
+                if card.artist_id == artist_id:
+                    card.set_avatar(path)
+            except RuntimeError:
+                pass
+
+    def _toggle_local_bookmark(self, illust_id: int, target_state: bool):
+        if self.client is None or not getattr(self.client, "is_logged_in", False):
+            info(self, "需要登录", "请先登录 Pixiv 后再同步收藏状态。")
+            return
+        worker = BookmarkToggleWorker(self.client, self.db, illust_id, bool(target_state))
+        self._bookmark_workers.append(worker)
+        worker.finished_ok.connect(self._on_local_bookmark_ok)
+        worker.failed.connect(lambda err: error(self, "收藏失败", err))
+        worker.finished.connect(lambda w=worker: self._release_bookmark_worker(w))
+        worker.start()
+
+    def _on_local_bookmark_ok(self, illust_id: int, new_state: bool):
+        card = self.cards_by_id.get(illust_id)
+        if card is not None:
+            try:
+                card.set_bookmarked(new_state)
+            except RuntimeError:
+                pass
+        for il in self.current_results:
+            if il.get("illust_id") == illust_id:
+                il["is_bookmarked"] = 1 if new_state else 0
+        if self.bookmark_filter_btn.isChecked():
+            self.refresh_gallery(reset_page=False)
+        self.status_changed.emit(f"作品 #{illust_id} {'已收藏 ♥' if new_state else '已取消收藏'}")
+
+    def _release_bookmark_worker(self, worker):
+        try:
+            self._bookmark_workers.remove(worker)
+        except ValueError:
+            pass
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
 
     def _on_thumb_loaded(self, gen_id: int, illust_id: int, qimg: QImage):
         if gen_id != self._gen_id:
@@ -566,7 +645,7 @@ class LocalGalleryWidget(QWidget):
         if not self.card_widgets:
             return
         avail_w = max(240, self.scroll.viewport().width() - 24)
-        cols = max(1, avail_w // 232)
+        cols = max(1, avail_w // 222)
         for idx, card in enumerate(self.card_widgets):
             self.grid_layout.addWidget(card, idx // cols, idx % cols)
 
@@ -635,6 +714,8 @@ class LocalGalleryWidget(QWidget):
         worker = self._tag_worker
         if worker is not None and worker.isRunning():
             return True
+        if self._avatar_worker is not None and self._avatar_worker.isRunning():
+            return True
         return self._pool.activeThreadCount() > 0
 
     def shutdown(self, timeout_ms: int = 2000):
@@ -643,6 +724,15 @@ class LocalGalleryWidget(QWidget):
         if worker is not None and worker.isRunning():
             worker.stop()
             worker.wait(timeout_ms)
+        if self._avatar_worker is not None and self._avatar_worker.isRunning():
+            self._avatar_worker.stop()
+            self._avatar_worker.wait(timeout_ms)
+        for bw in list(self._bookmark_workers):
+            try:
+                if bw.isRunning():
+                    bw.wait(timeout_ms)
+            except RuntimeError:
+                pass
         self._pool.clear()
         self._pool.waitForDone(timeout_ms)
 

@@ -635,7 +635,11 @@ class AvatarBatchWorker(QThread):
             return None
         aid = a["artist_id"]
         url = a.get("avatar_url") or ""
-        path = self.provider.download_avatar_to_cache(aid, url)
+        path = None
+        if hasattr(self.provider, "fetch_artist_avatar_path"):
+            path = self.provider.fetch_artist_avatar_path(aid, url)
+        elif url:
+            path = self.provider.download_avatar_to_cache(aid, url)
         return (aid, str(path)) if path else None
 
     def run(self):
