@@ -1,4 +1,5 @@
 import json
+import threading
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
@@ -80,31 +81,36 @@ DEFAULT_CONFIG = {
 class Config:
     def __init__(self, path: Path = CONFIG_PATH):
         self.path = path
+        self._lock = threading.RLock()
         self.data = dict(DEFAULT_CONFIG)
         self.load()
 
     def load(self):
-        if self.path.exists():
-            try:
-                loaded = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    self.data.update(loaded)
-            except Exception:
-                pass
-        Path(self.data["download_dir"]).mkdir(parents=True, exist_ok=True)
-        Path(self.data.get("cache_dir") or DEFAULT_CACHE_DIR).mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            if self.path.exists():
+                try:
+                    loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        self.data.update(loaded)
+                except Exception:
+                    pass
+            Path(self.data["download_dir"]).mkdir(parents=True, exist_ok=True)
+            Path(self.data.get("cache_dir") or DEFAULT_CACHE_DIR).mkdir(parents=True, exist_ok=True)
 
     def save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps(self.data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(
+                json.dumps(self.data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
 
     def get(self, key, default=None):
-        return self.data.get(key, default)
+        with self._lock:
+            return self.data.get(key, default)
 
     def set(self, key, value, auto_save: bool = True):
-        self.data[key] = value
-        if auto_save:
-            self.save()
+        with self._lock:
+            self.data[key] = value
+            if auto_save:
+                self.save()

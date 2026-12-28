@@ -411,6 +411,13 @@ class AutoDownloadFollowingWorker(QThread):
                         )
                         self.log_msg.emit(f"  ! 下载 #{il['illust_id']} 失败: {e}")
 
+            # Drain priority items enqueued while the last work/artist was being processed.
+            tail_box = {"dl": 0, "sk": 0, "err": 0}
+            self._drain_priority_queue(download_dir, skip_existing, write_sidecar, dl_delay, tail_box)
+            total_downloaded += tail_box["dl"]
+            total_skipped += tail_box["sk"]
+            total_errors += tail_box["err"]
+
             self.finished_summary.emit(
                 {
                     "artists": total_artists,
@@ -836,6 +843,7 @@ class AutoDownloadBookmarksWorker(QThread):
                     skip_existing=skip_existing,
                     write_sidecar_json=write_sidecar,
                     delay=dl_delay,
+                    stop_check=lambda: self._stop_flag,
                     progress_cb=_pprog,
                 )
                 self.db.set_illust_bookmarked(iid, True)
@@ -948,6 +956,7 @@ class AutoDownloadBookmarksWorker(QThread):
                             skip_existing=skip_existing,
                             write_sidecar_json=write_sidecar,
                             delay=dl_delay,
+                            stop_check=lambda: self._stop_flag,
                             progress_cb=_img_prog,
                         )
                         self.db.set_illust_bookmarked(iid, True)
@@ -976,6 +985,13 @@ class AutoDownloadBookmarksWorker(QThread):
                     break
                 if req_delay > 0 and not self._stop_flag:
                     time.sleep(req_delay)
+
+            # Drain priority items enqueued while the last bookmark was being processed.
+            tail_box = {"dl": 0, "sk": 0, "err": 0}
+            self._drain_priority_queue(download_dir, skip_existing, write_sidecar, dl_delay, tail_box)
+            total_dl += tail_box["dl"]
+            total_sk += tail_box["sk"]
+            total_err += tail_box["err"]
 
             self.finished_summary.emit(
                 {

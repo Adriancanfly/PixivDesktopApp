@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QStyle,
@@ -22,7 +21,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui import theme
 from ui.artwork_label import ArtworkLabel
+from ui.dialogs import error, info
 from ui.online_viewer import OnlineImageViewerDialog
 from workers import (
     ArtistAvatarWorker,
@@ -58,26 +59,24 @@ class ArtistCard(QFrame):
         row.setSpacing(10)
 
         self.avatar_lbl = QLabel("头像")
+        self.avatar_lbl.setObjectName("avatarLarge")
         self.avatar_lbl.setFixedSize(64, 64)
         self.avatar_lbl.setAlignment(Qt.AlignCenter)
-        self.avatar_lbl.setStyleSheet(
-            "background-color: #0e1217; border-radius: 32px; color: #64748b; font-size: 11px;"
-        )
         row.addWidget(self.avatar_lbl)
 
-        info = QVBoxLayout()
-        info.setSpacing(4)
+        info_col = QVBoxLayout()
+        info_col.setSpacing(4)
         name_lbl = QLabel(self.artist_name)
-        name_lbl.setStyleSheet("color: #f1f5f9; font-weight: 600; font-size: 13px;")
+        name_lbl.setProperty("role", "cardTitle")
         name_lbl.setText(name_lbl.fontMetrics().elidedText(self.artist_name, Qt.ElideRight, 114))
         name_lbl.setToolTip(self.artist_name)
-        info.addWidget(name_lbl)
+        info_col.addWidget(name_lbl)
 
         id_lbl = QLabel(f"ID: {self.artist_id}")
-        id_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
-        info.addWidget(id_lbl)
-        info.addStretch()
-        row.addLayout(info, 1)
+        id_lbl.setProperty("badge", "id")
+        info_col.addWidget(id_lbl)
+        info_col.addStretch()
+        row.addLayout(info_col, 1)
 
     def set_avatar(self, path: str):
         pm = QPixmap(path)
@@ -117,9 +116,7 @@ class OnlineIllustCard(QFrame):
         self.thumb_lbl.setAlignment(Qt.AlignCenter)
         self.thumb_lbl.setCursor(Qt.PointingHandCursor)
         self.thumb_lbl.setToolTip("点击查看大图")
-        self.thumb_lbl.setStyleSheet(
-            "background: transparent; border-radius: 10px; color: #aaa7b0; font-size: 11px;"
-        )
+        self.thumb_lbl.setProperty("role", "hint")
         self.thumb_lbl.mousePressEvent = self._on_thumb_click
         if cached_thumb:
             self.set_thumbnail(cached_thumb)
@@ -127,30 +124,25 @@ class OnlineIllustCard(QFrame):
 
         badge_row = QHBoxLayout()
         w, h = illust.get("width", 0), illust.get("height", 0)
-        o_text = "横图" if w > h else ("竖图" if h > w else "方图")
+        orient_key = "landscape" if w > h else ("portrait" if h > w else "square")
+        o_text = {"landscape": "横图", "portrait": "竖图", "square": "方图"}[orient_key]
         o_lbl = QLabel(o_text)
-        o_lbl.setStyleSheet(
-            "background-color: #1f334a; color: #7dd3fc; border-radius: 4px; "
-            "padding: 1px 6px; font-size: 11px;"
-        )
+        o_lbl.setProperty("badge", orient_key)
         badge_row.addWidget(o_lbl)
         if illust.get("page_count", 1) > 1:
             p_lbl = QLabel(f"{illust['page_count']}P")
-            p_lbl.setStyleSheet(
-                "background-color: #2b3442; color: #e2e8f0; border-radius: 4px; "
-                "padding: 1px 6px; font-size: 11px;"
-            )
+            p_lbl.setProperty("badge", "pages")
             badge_row.addWidget(p_lbl)
         badge_row.addStretch()
         bm_lbl = QLabel(f"♥ {illust.get('total_bookmarks', 0)}")
-        bm_lbl.setStyleSheet("color: #f472b6; font-size: 11px;")
+        bm_lbl.setProperty("badge", "count")
         badge_row.addWidget(bm_lbl)
         layout.addLayout(badge_row)
 
         title = illust.get("title", "") or "无标题"
         title_lbl = QLabel(title)
         title_lbl.setCursor(Qt.PointingHandCursor)
-        title_lbl.setStyleSheet("color: #f1f5f9; font-weight: 600; font-size: 12px;")
+        title_lbl.setProperty("role", "cardTitle")
         title_lbl.setText(title_lbl.fontMetrics().elidedText(title, Qt.ElideRight, 202))
         title_lbl.setToolTip(title)
         title_lbl.mousePressEvent = self._on_thumb_click
@@ -160,10 +152,7 @@ class OnlineIllustCard(QFrame):
         artist_btn = QPushButton(artist_name)
         artist_btn.setFlat(True)
         artist_btn.setCursor(Qt.PointingHandCursor)
-        artist_btn.setStyleSheet(
-            "QPushButton { text-align: left; border: none; padding: 0; color: #94a3b8; font-size: 11px; }"
-            "QPushButton:hover { color: #4db8ff; }"
-        )
+        artist_btn.setProperty("variant", "link")
         artist_btn.clicked.connect(
             lambda: self.artist_clicked.emit(illust["artist_id"], artist_name)
         )
@@ -172,7 +161,7 @@ class OnlineIllustCard(QFrame):
         tags = illust.get("tags") or []
         tag_str = " ".join(f"#{t['name']}" for t in tags[:3])
         tag_lbl = QLabel(tag_str or "无标签")
-        tag_lbl.setStyleSheet("color: #c0c4d4; font-size: 11px;")
+        tag_lbl.setProperty("role", "caption")
         tag_lbl.setText(tag_lbl.fontMetrics().elidedText(tag_lbl.text(), Qt.ElideRight, 202))
         tag_lbl.setToolTip("、".join(t["name"] for t in tags))
         layout.addWidget(tag_lbl)
@@ -181,9 +170,9 @@ class OnlineIllustCard(QFrame):
         btn_row.setSpacing(4)
         self.dl_btn = QPushButton("已下载" if already_saved else "下载")
         self.dl_btn.setFixedHeight(28)
+        self.dl_btn.setProperty("size", "tiny")
         if not already_saved:
             self.dl_btn.setObjectName("primaryBtn")
-        self.dl_btn.setStyleSheet("padding: 2px 6px; font-size: 12px;")
         self.dl_btn.clicked.connect(lambda: self.download_clicked.emit(self.illust))
         btn_row.addWidget(self.dl_btn, 1)
 
@@ -192,7 +181,7 @@ class OnlineIllustCard(QFrame):
         self.folder_btn.setFixedSize(30, 28)
         self.folder_btn.setCursor(Qt.PointingHandCursor)
         self.folder_btn.setToolTip("打开所在文件夹")
-        self.folder_btn.setStyleSheet("padding: 2px;")
+        self.folder_btn.setProperty("variant", "tool")
         self.folder_btn.clicked.connect(lambda: self.open_folder_clicked.emit(self.illust_id))
         btn_row.addWidget(self.folder_btn)
         if not already_saved:
@@ -209,7 +198,7 @@ class OnlineIllustCard(QFrame):
         open_btn = QPushButton("网页")
         open_btn.setFixedSize(48, 28)
         open_btn.setCursor(Qt.PointingHandCursor)
-        open_btn.setStyleSheet("padding: 2px 6px; font-size: 12px;")
+        open_btn.setProperty("size", "tiny")
         work_url = provider.work_url(self.illust_id) if provider else ""
         open_btn.setEnabled(bool(work_url))
         open_btn.clicked.connect(lambda: webbrowser.open(work_url) if work_url else None)
@@ -223,14 +212,11 @@ class OnlineIllustCard(QFrame):
     def _refresh_heart(self):
         if self.is_bookmarked:
             self.heart_btn.setText("♥")
-            self.heart_btn.setStyleSheet(
-                "QPushButton { background-color: #6b1d36; color: #ff4d7e; border: 1px solid #f43f5e; font-size: 14px; padding: 1px; }"
-            )
         else:
             self.heart_btn.setText("♡")
-            self.heart_btn.setStyleSheet(
-                "QPushButton { background-color: #202733; color: #f472b6; border: 1px solid #303b4c; font-size: 14px; padding: 1px; }"
-            )
+        self.heart_btn.setProperty("size", "tiny")
+        theme.set_prop(self.heart_btn, "variant", "pink")
+        theme.set_prop(self.heart_btn, "active", bool(self.is_bookmarked))
 
     def set_bookmarked(self, state: bool):
         self.is_bookmarked = state
@@ -246,9 +232,8 @@ class OnlineIllustCard(QFrame):
 
     def mark_downloaded(self):
         self.dl_btn.setText("已下载")
-        self.dl_btn.setObjectName("")
-        self.dl_btn.style().unpolish(self.dl_btn)
-        self.dl_btn.style().polish(self.dl_btn)
+        self.dl_btn.setProperty("downloaded", True)
+        theme.repolish(self.dl_btn)
         self.folder_btn.setVisible(True)
 
 
@@ -421,7 +406,7 @@ class OnlineBrowserWidget(QWidget):
         fb_layout.setSpacing(8)
 
         inc_lbl = QLabel("包含标签：")
-        inc_lbl.setStyleSheet("color: #7dd3fc; font-size: 12px; border: none;")
+        inc_lbl.setProperty("role", "accent")
         fb_layout.addWidget(inc_lbl)
         self.include_filter_edit = QLineEdit()
         self.include_filter_edit.setPlaceholderText("空格或逗号分隔，如：原创 少女")
@@ -429,7 +414,7 @@ class OnlineBrowserWidget(QWidget):
         fb_layout.addWidget(self.include_filter_edit, 1)
 
         exc_lbl = QLabel("排除标签：")
-        exc_lbl.setStyleSheet("color: #fda4af; font-size: 12px; border: none;")
+        exc_lbl.setProperty("role", "danger")
         fb_layout.addWidget(exc_lbl)
         self.exclude_filter_edit = QLineEdit()
         self.exclude_filter_edit.setPlaceholderText("空格或逗号分隔，如：R-18 漫画")
@@ -452,11 +437,11 @@ class OnlineBrowserWidget(QWidget):
 
         tp_head = QHBoxLayout()
         self.fav_sync_lbl = QLabel("来自线上收藏缓存（增量同步，避免重复全量抓取）")
-        self.fav_sync_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; border: none;")
+        self.fav_sync_lbl.setProperty("role", "muted")
         tp_head.addWidget(self.fav_sync_lbl)
 
         self.sync_bm_btn = QPushButton("同步新收藏")
-        self.sync_bm_btn.setStyleSheet("padding: 2px 10px; font-size: 11px;")
+        self.sync_bm_btn.setProperty("size", "small")
         self.sync_bm_btn.setToolTip("增量抓取线上新增收藏的标签（遇到已缓存的作品即自动停止）")
         self.sync_bm_btn.clicked.connect(lambda: self._start_bookmark_sync(full=False))
         tp_head.addWidget(self.sync_bm_btn)
@@ -465,24 +450,24 @@ class OnlineBrowserWidget(QWidget):
         self.src_artist_btn = QPushButton("画师标签")
         self.src_artist_btn.setCheckable(True)
         self.src_artist_btn.setVisible(False)
-        self.src_artist_btn.setStyleSheet("padding: 2px 10px; font-size: 11px;")
+        self.src_artist_btn.setProperty("size", "small")
         self.src_artist_btn.clicked.connect(lambda: self._set_tag_source("artist"))
         tp_head.addWidget(self.src_artist_btn)
 
         self.src_fav_btn = QPushButton("收藏常用标签")
         self.src_fav_btn.setCheckable(True)
         self.src_fav_btn.setChecked(True)
-        self.src_fav_btn.setStyleSheet("padding: 2px 10px; font-size: 11px;")
+        self.src_fav_btn.setProperty("size", "small")
         self.src_fav_btn.clicked.connect(lambda: self._set_tag_source("fav"))
         tp_head.addWidget(self.src_fav_btn)
 
         action_lbl = QLabel("（点击：1次包含 / 2次排除 / 3次取消）")
-        action_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; border: none;")
+        action_lbl.setProperty("role", "hint")
         tp_head.addWidget(action_lbl)
         self._refresh_tag_source_btns()
 
         self.more_tags_btn = QPushButton("显示更多")
-        self.more_tags_btn.setStyleSheet("padding: 2px 10px; font-size: 11px;")
+        self.more_tags_btn.setProperty("size", "small")
         self.more_tags_btn.clicked.connect(self._toggle_more_fav_tags)
         tp_head.addWidget(self.more_tags_btn)
         tp_layout.addLayout(tp_head)
@@ -501,11 +486,9 @@ class OnlineBrowserWidget(QWidget):
         ah_outer.addStretch()
 
         self.artist_avatar_lbl = QLabel("头像")
+        self.artist_avatar_lbl.setObjectName("avatarSmall")
         self.artist_avatar_lbl.setFixedSize(56, 56)
         self.artist_avatar_lbl.setAlignment(Qt.AlignCenter)
-        self.artist_avatar_lbl.setStyleSheet(
-            "background-color: #0e1217; border-radius: 28px; color: #64748b; font-size: 11px; border: 1px solid #2b3b4e;"
-        )
         ah_outer.addWidget(self.artist_avatar_lbl)
         ah_outer.addSpacing(12)
 
@@ -514,25 +497,22 @@ class OnlineBrowserWidget(QWidget):
         name_row = QHBoxLayout()
         name_row.setSpacing(6)
         self.artist_name_lbl = QLabel("")
-        self.artist_name_lbl.setStyleSheet(
-            "color: #f8fafc; font-size: 17px; font-weight: 700; border: none;"
-        )
+        self.artist_name_lbl.setProperty("role", "title")
         name_row.addWidget(self.artist_name_lbl)
 
         self.artist_ext_btn = QPushButton("↗")
+        self.artist_ext_btn.setObjectName("circleIconButton")
+        self.artist_ext_btn.setProperty("variant", "blue")
         self.artist_ext_btn.setFixedSize(26, 26)
         self.artist_ext_btn.setCursor(Qt.PointingHandCursor)
         self.artist_ext_btn.setToolTip("在浏览器中打开画师主页")
-        self.artist_ext_btn.setStyleSheet(
-            "QPushButton { background-color: #1f334a; color: #7dd3fc; border: 1px solid #2f4f73; "
-            "border-radius: 13px; font-size: 13px; font-weight: 700; padding: 0; }"
-            "QPushButton:hover { background-color: #0096fa; color: #ffffff; }"
-        )
         self.artist_ext_btn.clicked.connect(self._open_artist_in_browser)
         name_row.addWidget(self.artist_ext_btn)
 
         self.artist_follow_btn = QPushButton("+ 关注画师")
         self.artist_follow_btn.setCursor(Qt.PointingHandCursor)
+        self.artist_follow_btn.setProperty("variant", "blue")
+        self.artist_follow_btn.setProperty("active", False)
         self.artist_follow_btn.clicked.connect(self._toggle_header_follow)
         name_row.addWidget(self.artist_follow_btn)
 
@@ -545,24 +525,20 @@ class OnlineBrowserWidget(QWidget):
         self.artist_dl_all_btn = QPushButton("⬇ 下载全部作品")
         self.artist_dl_all_btn.setCursor(Qt.PointingHandCursor)
         self.artist_dl_all_btn.setToolTip("手动下载该画师的全部静态作品（不受「排除自动下载」影响）")
-        self.artist_dl_all_btn.setStyleSheet(
-            "QPushButton { background-color: #164e3f; color: #6ee7b7; border: 1px solid #10b981; "
-            "border-radius: 13px; padding: 3px 12px; font-size: 12px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #1c6350; }"
-        )
+        self.artist_dl_all_btn.setProperty("variant", "green")
         self.artist_dl_all_btn.clicked.connect(self._toggle_download_artist_all)
         name_row.addWidget(self.artist_dl_all_btn)
         ah_info.addLayout(name_row)
 
         self.artist_id_lbl = QLabel("")
-        self.artist_id_lbl.setStyleSheet("color: #64748b; font-size: 11px; border: none;")
+        self.artist_id_lbl.setProperty("badge", "id")
         ah_info.addWidget(self.artist_id_lbl)
         ah_outer.addLayout(ah_info)
         ah_outer.addStretch()
         root.addWidget(self.artist_header)
 
         self.hint_label = QLabel("选择浏览模式或输入关键词开始探索。登录入口位于左侧账号菜单。")
-        self.hint_label.setStyleSheet("color: #9aa7b8; font-size: 12px;")
+        self.hint_label.setProperty("role", "muted")
         root.addWidget(self.hint_label)
 
         self.scroll = QScrollArea()
@@ -617,16 +593,8 @@ class OnlineBrowserWidget(QWidget):
         for key, btn in (("artist", self.src_artist_btn), ("fav", self.src_fav_btn)):
             active = key == self._tag_source
             btn.setChecked(active)
-            if active:
-                btn.setStyleSheet(
-                    "QPushButton { background-color: #0d2b45; color: #7dd3fc; border: 1px solid #0096fa; "
-                    "font-weight: 600; padding: 2px 10px; font-size: 11px; }"
-                )
-            else:
-                btn.setStyleSheet(
-                    "QPushButton { background-color: #18202c; color: #94a3b8; border: 1px solid #2b3545; "
-                    "padding: 2px 10px; font-size: 11px; }"
-                )
+            btn.setProperty("variant", "blue")
+            theme.set_prop(btn, "active", bool(active))
 
     def _get_artist_top_tags(self, limit: int = 10) -> List[dict]:
         counts: Dict[str, dict] = {}
@@ -695,7 +663,7 @@ class OnlineBrowserWidget(QWidget):
 
         if not tags:
             empty = QLabel(empty_msg)
-            empty.setStyleSheet("color: #64748b; font-size: 12px; border: none;")
+            empty.setProperty("role", "hint")
             self.fav_tags_grid.addWidget(empty, 0, 0)
             return
 
@@ -709,18 +677,13 @@ class OnlineBrowserWidget(QWidget):
             chip.setCursor(Qt.PointingHandCursor)
             if name in inc_set:
                 chip.setText(f"[+] {base_lbl}")
-                chip.setStyleSheet(
-                    "QPushButton { background-color: #102a43; color: #7dd3fc; border: 1px solid #0096fa; "
-                    "border-radius: 6px; padding: 4px 8px; font-weight: 600; }"
-                )
+                chip.setProperty("filter", "include")
             elif name in exc_set:
                 chip.setText(f"[-] {base_lbl}")
-                chip.setStyleSheet(
-                    "QPushButton { background-color: #3d1622; color: #fda4af; border: 1px solid #f43f5e; "
-                    "border-radius: 6px; padding: 4px 8px; font-weight: 600; }"
-                )
+                chip.setProperty("filter", "exclude")
             else:
                 chip.setText(base_lbl)
+                chip.setProperty("filter", "neutral")
             chip.setToolTip(f"{tip_prefix} {t['cnt']} 件包含此标签（点击：1次包含 / 2次排除 / 3次取消）")
             chip.clicked.connect(lambda _c=False, tn=name: self._on_fav_tag_clicked(tn))
             self.fav_tags_grid.addWidget(chip, idx // cols, idx % cols)
@@ -823,6 +786,7 @@ class OnlineBrowserWidget(QWidget):
                 il,
                 already_saved=already,
                 cached_thumb=str(cached) if cached else "",
+                provider=provider,
             )
             card.download_clicked.connect(self._download_one)
             card.artist_clicked.connect(self.load_artist)
@@ -850,10 +814,15 @@ class OnlineBrowserWidget(QWidget):
         self.artist_header.setVisible(is_artist)
         self.filter_bar.setVisible(self.current_mode != "following_artists")
         if not is_artist:
+            self._artist_follow_hint = None
             return
         self.artist_name_lbl.setText(self.current_artist_name or f"画师 {self.current_artist_id}")
         self.artist_id_lbl.setText(f"ID: {self.current_artist_id}")
-        self._current_artist_followed = bool(self.db.is_artist_followed(self.current_artist_id))
+        hint = getattr(self, "_artist_follow_hint", None)
+        if hint is not None and hint[0] == self.current_artist_id:
+            self._current_artist_followed = bool(hint[1])
+        else:
+            self._current_artist_followed = bool(self.db.is_artist_followed(self.current_artist_id))
         self._refresh_header_follow_btn()
         self.artist_avatar_lbl.clear()
         self.artist_avatar_lbl.setText("头像")
@@ -913,11 +882,20 @@ class OnlineBrowserWidget(QWidget):
         self.current_artist_id = prev["artist_id"]
         self.current_artist_name = prev["artist_name"]
 
-        self.mode_combo.blockSignals(True)
-        idx = self.mode_combo.findData(self.current_mode)
-        if idx >= 0:
-            self.mode_combo.setCurrentIndex(idx)
-        self.mode_combo.blockSignals(False)
+        self._select_mode_combo(self.current_mode)
+        if self.current_mode == "artist" and self.current_artist_id:
+            state = self._guess_follow_state(self.current_artist_id)
+            self._artist_follow_hint = (
+                (self.current_artist_id, state) if state is not None else None
+            )
+        else:
+            self._artist_follow_hint = None
+        rank_data = prev.get("ranking_mode") or "day"
+        rank_idx = self.rank_combo.findData(rank_data)
+        if rank_idx >= 0:
+            self.rank_combo.blockSignals(True)
+            self.rank_combo.setCurrentIndex(rank_idx)
+            self.rank_combo.blockSignals(False)
         self.rank_combo.setVisible(self.current_mode == "ranking")
 
         self.search_edit.setText(prev["keyword"])
@@ -925,6 +903,17 @@ class OnlineBrowserWidget(QWidget):
         self._refresh_tag_source_btns()
         self._update_artist_header()
         self.load_feed(reset=True)
+
+    def _select_mode_combo(self, mode: str):
+        """Sync the mode combo box with the active mode, including the search result mode."""
+        self.mode_combo.blockSignals(True)
+        idx = self.mode_combo.findData(mode)
+        if idx < 0 and mode == "search":
+            self.mode_combo.addItem("搜索结果", "search")
+            idx = self.mode_combo.count() - 1
+        if idx >= 0:
+            self.mode_combo.setCurrentIndex(idx)
+        self.mode_combo.blockSignals(False)
 
     def set_source(self, source_id: str):
         index = self.site_combo.findData(source_id)
@@ -943,6 +932,7 @@ class OnlineBrowserWidget(QWidget):
         self.back_btn.setVisible(False)
         self.current_artist_id = None
         self.current_artist_name = ""
+        self._artist_follow_hint = None
         self.mode_combo.blockSignals(True)
         self.mode_combo.setCurrentIndex(0)
         self.mode_combo.blockSignals(False)
@@ -966,8 +956,13 @@ class OnlineBrowserWidget(QWidget):
         self._nav_history.clear()
         self.back_btn.setVisible(False)
         self.current_mode = self.mode_combo.currentData()
+        if self.current_mode == "search" and not self.search_edit.text().strip():
+            # Empty search mode selection falls back to the default follow feed.
+            self.current_mode = "follow"
+            self._select_mode_combo("follow")
         self.current_artist_id = None
         self.current_artist_name = ""
+        self._artist_follow_hint = None
         self.rank_combo.setVisible(self.current_mode == "ranking")
         self._tag_source = "fav"
         self._refresh_tag_source_btns()
@@ -985,6 +980,8 @@ class OnlineBrowserWidget(QWidget):
         self.current_mode = "search"
         self.current_artist_id = None
         self.current_artist_name = ""
+        self._artist_follow_hint = None
+        self._select_mode_combo("search")
         self.rank_combo.setVisible(False)
         self._update_artist_header()
         self._auto_refresh_if_ready()
@@ -1005,6 +1002,12 @@ class OnlineBrowserWidget(QWidget):
         finally:
             self.grid_container.setUpdatesEnabled(True)
 
+    def _guess_follow_state(self, artist_id):
+        for it in self.items:
+            if it.get("artist_id") == artist_id and "artist_is_followed" in it:
+                return bool(it.get("artist_is_followed"))
+        return None
+
     def load_artist(self, artist_id: int, artist_name: str):
         if self.current_mode == "artist" and self.current_artist_id == artist_id:
             return
@@ -1012,6 +1015,10 @@ class OnlineBrowserWidget(QWidget):
         self.current_mode = "artist"
         self.current_artist_id = artist_id
         self.current_artist_name = artist_name
+        # Reuse the follow state already present on feed works to avoid a wrong
+        # "+ 关注画师" flash before the artist feed returns.
+        state = self._guess_follow_state(artist_id)
+        self._artist_follow_hint = (artist_id, state) if state is not None else None
         self.rank_combo.setVisible(False)
         self._tag_source = "artist"
         self._refresh_tag_source_btns()
@@ -1130,10 +1137,9 @@ class OnlineBrowserWidget(QWidget):
                 self.current_artist_name = first["artist_name"]
                 self.artist_name_lbl.setText(self.current_artist_name)
             if "artist_is_followed" in first:
-                followed_now = bool(first.get("artist_is_followed")) or bool(
-                    self.db.is_artist_followed(self.current_artist_id)
-                )
+                followed_now = bool(first.get("artist_is_followed"))
                 self._current_artist_followed = followed_now
+                self._artist_follow_hint = (self.current_artist_id, followed_now)
                 self._refresh_header_follow_btn()
             if first.get("artist_avatar_url") and self.artist_avatar_lbl.pixmap() is None:
                 self._update_artist_header(fallback_avatar_url=first["artist_avatar_url"])
@@ -1198,7 +1204,7 @@ class OnlineBrowserWidget(QWidget):
             return
         self.go_btn.setEnabled(True)
         self.hint_label.setText(f"加载失败：{err}")
-        QMessageBox.critical(self, "在线浏览失败", err)
+        error(self, "在线浏览失败", err)
 
     def _on_thumb_ready(self, gen: int, illust_id: int, path: str):
         if gen != self._feed_gen:
@@ -1231,7 +1237,7 @@ class OnlineBrowserWidget(QWidget):
         w = BookmarkToggleWorker(provider, self.db, illust["illust_id"], target)
         self._track_worker(w)
         w.finished_ok.connect(self._sync_bookmark_state)
-        w.failed.connect(lambda e: QMessageBox.critical(self, "收藏失败", e))
+        w.failed.connect(lambda e: error(self, "收藏失败", e))
         w.start()
 
     def _sync_bookmark_state(self, illust_id: int, new_state: bool):
@@ -1262,6 +1268,7 @@ class OnlineBrowserWidget(QWidget):
                 it["artist_is_followed"] = new_state
         if self.current_mode == "artist" and self.current_artist_id == artist_id:
             self._current_artist_followed = new_state
+            self._artist_follow_hint = (artist_id, new_state)
             self._refresh_header_follow_btn()
         self.status_changed.emit(f"画师 {artist_id} {'已关注' if new_state else '已取消关注'}")
 
@@ -1292,7 +1299,7 @@ class OnlineBrowserWidget(QWidget):
 
     def _on_single_dl_failed(self, err: str):
         self.progress_changed.emit(0, 0, "下载失败")
-        QMessageBox.critical(self, "下载失败", err)
+        error(self, "下载失败", err)
 
     def _start_bookmark_sync(self, full: bool = False):
         provider = self.active_provider
@@ -1329,19 +1336,11 @@ class OnlineBrowserWidget(QWidget):
         if self._current_artist_followed:
             self.artist_follow_btn.setText("✓ 已关注")
             self.artist_follow_btn.setToolTip("点击取消关注该画师")
-            self.artist_follow_btn.setStyleSheet(
-                "QPushButton { background-color: #0d2b45; color: #7dd3fc; border: 1px solid #0096fa; "
-                "border-radius: 13px; padding: 3px 12px; font-size: 12px; font-weight: 600; }"
-                "QPushButton:hover { background-color: #163e63; }"
-            )
         else:
             self.artist_follow_btn.setText("+ 关注画师")
             self.artist_follow_btn.setToolTip("点击关注该画师")
-            self.artist_follow_btn.setStyleSheet(
-                "QPushButton { background-color: #0096fa; color: #ffffff; border: 1px solid #0096fa; "
-                "border-radius: 13px; padding: 3px 12px; font-size: 12px; font-weight: 600; }"
-                "QPushButton:hover { background-color: #21a6ff; }"
-            )
+        self.artist_follow_btn.setProperty("variant", "blue")
+        theme.set_prop(self.artist_follow_btn, "active", bool(self._current_artist_followed))
         self._refresh_header_exclude_btn()
 
     def _toggle_header_follow(self):
@@ -1362,7 +1361,7 @@ class OnlineBrowserWidget(QWidget):
 
     def _on_header_follow_failed(self, err: str):
         self.artist_follow_btn.setEnabled(True)
-        QMessageBox.critical(self, "关注操作失败", err)
+        error(self, "关注操作失败", err)
 
     def _refresh_header_exclude_btn(self):
         if not self._current_artist_followed or not self.current_artist_id:
@@ -1375,21 +1374,12 @@ class OnlineBrowserWidget(QWidget):
             self.artist_exclude_btn.setToolTip(
                 "已将该画师排除在「自动下载全部关注画师」之外（不影响收藏下载与手动下载）。点击恢复自动下载。"
             )
-            self.artist_exclude_btn.setStyleSheet(
-                "QPushButton { background-color: #4a2511; color: #fdba74; border: 1px solid #f97316; "
-                "border-radius: 13px; padding: 3px 12px; font-size: 12px; font-weight: 600; }"
-                "QPushButton:hover { background-color: #5f3117; }"
-            )
         else:
             self.artist_exclude_btn.setText("排除自动下载")
             self.artist_exclude_btn.setToolTip(
                 "点击将该画师排除在「自动下载全部关注画师」之外（不影响收藏下载与手动下载）。"
             )
-            self.artist_exclude_btn.setStyleSheet(
-                "QPushButton { background-color: #18202c; color: #94a3b8; border: 1px solid #334155; "
-                "border-radius: 13px; padding: 3px 12px; font-size: 12px; font-weight: 600; }"
-                "QPushButton:hover { background-color: #263142; color: #e2e8f0; }"
-            )
+        theme.set_prop(self.artist_exclude_btn, "variant", "orange" if excluded else "")
 
     def _toggle_header_exclude(self):
         if not self.current_artist_id:
@@ -1461,12 +1451,12 @@ class OnlineBrowserWidget(QWidget):
         self.artist_dl_all_btn.setEnabled(True)
         self.artist_dl_all_btn.setText("⬇ 下载全部作品")
         self.progress_changed.emit(0, 0, "画师作品下载失败")
-        QMessageBox.critical(self, "下载画师全部作品失败", err)
+        error(self, "下载画师全部作品失败", err)
 
     def _open_illust_folder(self, illust_id: int):
         local_row = self.db.get_illust_detail(int(illust_id))
         if not local_row or not local_row.get("images"):
-            QMessageBox.information(self, "提示", "未在本地找到该作品的文件记录。")
+            info(self, "提示", "未在本地找到该作品的文件记录。")
             return
         target_path = None
         for im in local_row["images"]:
@@ -1475,7 +1465,7 @@ class OnlineBrowserWidget(QWidget):
                 target_path = fp
                 break
         if target_path is None:
-            QMessageBox.information(self, "提示", "本地图片文件不存在或已被移动。")
+            info(self, "提示", "本地图片文件不存在或已被移动。")
             return
         target = target_path.resolve()
         if sys.platform.startswith("win"):
@@ -1505,6 +1495,15 @@ class OnlineBrowserWidget(QWidget):
                     pass
         finally:
             self.grid_container.setUpdatesEnabled(True)
+
+    def is_busy(self) -> bool:
+        for w in list(self._active_workers) + [self._artist_dl_worker]:
+            try:
+                if w is not None and w.isRunning():
+                    return True
+            except RuntimeError:
+                pass
+        return False
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

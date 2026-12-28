@@ -8,11 +8,9 @@ from PIL import Image
 from PySide6.QtCore import QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QStackedLayout,
@@ -21,6 +19,9 @@ from PySide6.QtWidgets import (
 )
 
 import config as _cfg
+from ui import theme
+from ui.dialogs import error, info
+from ui.glass import GlassDialog
 from workers import BookmarkToggleWorker, FollowArtistWorker, SingleDownloadWorker
 
 
@@ -88,19 +89,19 @@ class CircularProgressRing(QWidget):
         rect = QRectF(margin, margin, self.width() - margin * 2, self.height() - margin * 2)
 
         # Background track ring
-        track_pen = QPen(QColor("#243040"), 6)
+        track_pen = QPen(QColor(255, 255, 255, 40), 6)
         track_pen.setCapStyle(Qt.RoundCap)
         painter.setPen(track_pen)
         painter.drawEllipse(rect)
 
         # Active arc
-        arc_pen = QPen(QColor("#0096fa"), 6)
+        arc_pen = QPen(QColor(theme.ACCENT), 6)
         arc_pen.setCapStyle(Qt.RoundCap)
         painter.setPen(arc_pen)
         if self._percent is not None:
             span = -int(self._percent * 360 / 100 * 16)
             painter.drawArc(rect, 90 * 16, span)
-            painter.setPen(QColor("#e6ecf5"))
+            painter.setPen(QColor(theme.TEXT))
             f = QFont()
             f.setPointSize(12)
             f.setBold(True)
@@ -133,20 +134,31 @@ class _OnlinePreviewStreamWorker(QThread):
         self.preview_url = preview_url
         self.original_url = original_url
         self.repair_local_path = repair_local_path
+        self._stop_flag = False
+
+    def stop(self):
+        self._stop_flag = True
 
     def run(self):
         client = self.provider.client if hasattr(self.provider, "client") else self.provider
 
         def _prog(done, total):
+            if self._stop_flag:
+                return
             if total > 0:
                 self.progress.emit(self.illust_id, self.page_index, int(done * 100 / total))
             else:
                 self.progress.emit(self.illust_id, self.page_index, -1)
 
+        if self._stop_flag:
+            return
+
         # Case A: Repair missing/corrupted local original file in-place
         if self.repair_local_path and self.original_url:
             try:
                 data = client.download_image_bytes(self.original_url, timeout=45, progress_cb=_prog)
+                if self._stop_flag:
+                    return
                 target = Path(self.repair_local_path)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
@@ -178,20 +190,23 @@ class _OnlinePreviewStreamWorker(QThread):
             return
 
         for url in (self.preview_url, self.original_url):
-            if not url:
+            if not url or self._stop_flag:
                 continue
             try:
                 data = client.download_image_bytes(url, timeout=30, progress_cb=_prog)
+                if self._stop_flag:
+                    return
                 cache_path.write_bytes(data)
                 self.finished_ok.emit(self.illust_id, self.page_index, str(cache_path), False)
                 return
             except Exception:
                 continue
 
-        self.failed.emit(self.illust_id, self.page_index, "图片加载失败，请检查网络或重试")
+        if not self._stop_flag:
+            self.failed.emit(self.illust_id, self.page_index, "图片加载失败，请检查网络或重试")
 
 
-class OnlineImageViewerDialog(QDialog):
+class OnlineImageViewerDialog(GlassDialog):
     bookmark_changed = Signal(int, bool)
     follow_changed = Signal(int, bool)
     illust_downloaded = Signal(int)
@@ -199,7 +214,11 @@ class OnlineImageViewerDialog(QDialog):
     tag_clicked = Signal(str)
 
     def __init__(self, illust: dict, provider, db, config, already_saved: bool = False, parent=None):
-        super().__init__(parent)
+        super().__init__(
+            parent,
+            title=f"在线预览 #{illust['illust_id']} - {illust.get('title', '')}",
+            resizable=True,
+        )
         self.illust = dict(illust)
         self.provider = provider
         self.db = db
@@ -225,8 +244,7 @@ class OnlineImageViewerDialog(QDialog):
         self._current_pixmap: Optional[QPixmap] = None
         self._active_workers: List = []
 
-        self.setWindowTitle(f"在线预览 #{self.illust_id} - {illust.get('title', '')}")
-        self.resize(1120, 760)
+        self.resize(1120, 780)
         self._build_ui()
         self._load_current_page()
 
@@ -248,29 +266,53 @@ class OnlineImageViewerDialog(QDialog):
         except RuntimeError:
             pass
 
+    def _cleanup_workers(self, timeout_ms: int = 1500):
+        """Stop and wait for background workers so closing never destroys a running QThread."""
+        workers = list(self._active_workers)
+        for w in workers:
+            try:
+                if hasattr(w, "stop"):
+                    w.stop()
+            except RuntimeError:
+                pass
+        for w in workers:
+            try:
+                if w.isRunning():
+                    w.wait(timeout_ms)
+            except RuntimeError:
+                pass
+
+    def done(self, result: int):
+        self._cleanup_workers()
+        super().done(result)
+
     def _build_ui(self):
-        root = QHBoxLayout(self)
+        self.body_layout.setContentsMargins(16, 4, 16, 16)
+        self.body_layout.setSpacing(12)
+        root = QHBoxLayout()
         root.setSpacing(12)
+        self.body_layout.addLayout(root, 1)
 
         left = QVBoxLayout()
+        left.setSpacing(10)
 
         # Stacked viewer: page 0 = image scroll, page 1 = animated circular progress overlay
         self.view_stack = QStackedLayout()
-        view_host = QWidget()
-        view_host.setStyleSheet("background-color: #0d1015; border-radius: 8px;")
+        view_host = QFrame()
+        view_host.setObjectName("viewHost")
         view_host.setLayout(self.view_stack)
 
         self.img_scroll = QScrollArea()
         self.img_scroll.setWidgetResizable(True)
         self.img_scroll.setAlignment(Qt.AlignCenter)
         self.img_label = QLabel()
+        self.img_label.setObjectName("imageLabel")
         self.img_label.setAlignment(Qt.AlignCenter)
-        self.img_label.setStyleSheet("background-color: #0d1015; color: #94a3b8;")
         self.img_scroll.setWidget(self.img_label)
 
         # Loading overlay with circular animated progress ring
-        loading_page = QWidget()
-        loading_page.setStyleSheet("background-color: #0d1015;")
+        loading_page = QFrame()
+        loading_page.setObjectName("viewHost")
         lp_layout = QVBoxLayout(loading_page)
         lp_layout.setAlignment(Qt.AlignCenter)
         lp_layout.setSpacing(14)
@@ -280,7 +322,7 @@ class OnlineImageViewerDialog(QDialog):
 
         self.loading_text = QLabel("正在加载高清预览…")
         self.loading_text.setAlignment(Qt.AlignCenter)
-        self.loading_text.setStyleSheet("color: #cbd5e1; font-size: 13px;")
+        self.loading_text.setProperty("role", "body")
         lp_layout.addWidget(self.loading_text)
 
         self.view_stack.addWidget(self.img_scroll)
@@ -293,7 +335,7 @@ class OnlineImageViewerDialog(QDialog):
         self.page_label = QLabel("1 / 1")
         self.page_label.setAlignment(Qt.AlignCenter)
         self.source_badge = QLabel("")
-        self.source_badge.setStyleSheet("color: #64748b; font-size: 11px;")
+        self.source_badge.setProperty("badge", "source")
         self.next_btn = QPushButton("下一张 →")
         self.next_btn.clicked.connect(self._next_page)
         self.zoom_btn = QPushButton("原始分辨率")
@@ -309,15 +351,15 @@ class OnlineImageViewerDialog(QDialog):
         root.addLayout(left, 3)
 
         side = QFrame()
-        side.setFixedWidth(300)
-        side.setStyleSheet("QFrame { background-color: #10141a; border-radius: 8px; }")
+        side.setObjectName("sidePanel")
+        side.setFixedWidth(310)
         sl = QVBoxLayout(side)
-        sl.setContentsMargins(14, 14, 14, 14)
+        sl.setContentsMargins(16, 16, 16, 16)
         sl.setSpacing(10)
 
         title = QLabel(self.illust.get("title", "无标题"))
         title.setWordWrap(True)
-        title.setStyleSheet("font-size: 16px; font-weight: 700; color: #ffffff;")
+        title.setProperty("role", "title")
         sl.addWidget(title)
 
         w = self.illust.get("width", 0)
@@ -327,11 +369,8 @@ class OnlineImageViewerDialog(QDialog):
         self.artist_btn = QPushButton(f"画师：{artist_name} ({self.artist_id})  ↗")
         self.artist_btn.setCursor(Qt.PointingHandCursor)
         self.artist_btn.setToolTip("点击跳转到该画师主页")
-        self.artist_btn.setStyleSheet(
-            "QPushButton { text-align: left; background-color: #18202c; color: #7dd3fc; "
-            "border: 1px solid #263547; border-radius: 6px; padding: 6px 8px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #1f334a; color: #ffffff; }"
-        )
+        self.artist_btn.setProperty("variant", "blue")
+        self.artist_btn.setProperty("align", "left")
         self.artist_btn.clicked.connect(self._go_to_artist)
         sl.addWidget(self.artist_btn)
 
@@ -343,15 +382,17 @@ class OnlineImageViewerDialog(QDialog):
             f"发布日期：{(self.illust.get('create_date') or '')[:10]}"
         )
         meta.setWordWrap(True)
-        meta.setStyleSheet("color: #b7c2d3; line-height: 1.5;")
+        meta.setProperty("role", "meta")
         sl.addWidget(meta)
 
         self.bookmark_btn = QPushButton()
+        self.bookmark_btn.setProperty("variant", "pink")
         self._refresh_bookmark_btn()
         self.bookmark_btn.clicked.connect(self._toggle_bookmark)
         sl.addWidget(self.bookmark_btn)
 
         self.follow_btn = QPushButton()
+        self.follow_btn.setProperty("variant", "blue")
         self._refresh_follow_btn()
         self.follow_btn.clicked.connect(self._toggle_follow)
         sl.addWidget(self.follow_btn)
@@ -359,11 +400,13 @@ class OnlineImageViewerDialog(QDialog):
         self.dl_btn = QPushButton("已下载" if self.already_saved else "下载原图并打标")
         if not self.already_saved:
             self.dl_btn.setObjectName("primaryBtn")
+        else:
+            self.dl_btn.setEnabled(False)
         self.dl_btn.clicked.connect(self._download_work)
         sl.addWidget(self.dl_btn)
 
         tag_title = QLabel("作品标签（点击搜索）：")
-        tag_title.setStyleSheet("font-weight: 600; color: #4db8ff; margin-top: 6px;")
+        tag_title.setProperty("role", "accent")
         sl.addWidget(tag_title)
 
         tag_scroll = QScrollArea()
@@ -382,11 +425,7 @@ class OnlineImageViewerDialog(QDialog):
                 btn = QPushButton(f"#{lbl_txt}")
                 btn.setCursor(Qt.PointingHandCursor)
                 btn.setToolTip(f"点击搜索标签：{tname}")
-                btn.setStyleSheet(
-                    "QPushButton { text-align: left; background-color: #1c2430; color: #d5e2f2; "
-                    "border: 1px solid #283242; border-radius: 6px; padding: 5px 8px; font-size: 12px; }"
-                    "QPushButton:hover { background-color: #1f334a; color: #7dd3fc; border-color: #0096fa; }"
-                )
+                btn.setProperty("variant", "tag")
                 btn.clicked.connect(lambda _c=False, tn=tname: self._on_tag_clicked(tn))
                 tag_box.addWidget(btn)
         tag_box.addStretch()
@@ -409,30 +448,20 @@ class OnlineImageViewerDialog(QDialog):
     def _refresh_bookmark_btn(self):
         if self.is_bookmarked:
             self.bookmark_btn.setText("♥ 已收藏（点击取消）")
-            self.bookmark_btn.setStyleSheet(
-                "QPushButton { background-color: #6b1d36; color: #fda4af; border: 1px solid #f43f5e; font-weight: 600; padding: 8px; }"
-            )
         else:
             self.bookmark_btn.setText("♡ 收藏（小红心）")
-            self.bookmark_btn.setStyleSheet(
-                "QPushButton { background-color: #202733; color: #f472b6; border: 1px solid #3c2939; font-weight: 600; padding: 8px; }"
-            )
+        theme.set_prop(self.bookmark_btn, "active", bool(self.is_bookmarked))
 
     def _refresh_follow_btn(self):
         if self.is_followed:
             self.follow_btn.setText("✓ 已关注画师（点击取消）")
-            self.follow_btn.setStyleSheet(
-                "QPushButton { background-color: #0d2b45; color: #7dd3fc; border: 1px solid #0096fa; font-weight: 600; padding: 8px; }"
-            )
         else:
             self.follow_btn.setText("+ 关注画师")
-            self.follow_btn.setStyleSheet(
-                "QPushButton { background-color: #202733; color: #e6ecf5; border: 1px solid #303b4c; font-weight: 600; padding: 8px; }"
-            )
+        theme.set_prop(self.follow_btn, "active", bool(self.is_followed))
 
     def _toggle_bookmark(self):
         if not self.provider or not self.provider.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先登录当前站点后再收藏。")
+            info(self, "需要登录", "请先登录当前站点后再收藏。")
             return
         self.bookmark_btn.setEnabled(False)
         w = BookmarkToggleWorker(self.provider, self.db, self.illust_id, not self.is_bookmarked)
@@ -450,11 +479,11 @@ class OnlineImageViewerDialog(QDialog):
 
     def _on_bookmark_failed(self, err: str):
         self.bookmark_btn.setEnabled(True)
-        QMessageBox.critical(self, "收藏操作失败", err)
+        error(self, "收藏操作失败", err)
 
     def _toggle_follow(self):
         if not self.provider or not self.provider.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先登录当前站点后再关注画师。")
+            info(self, "需要登录", "请先登录当前站点后再关注画师。")
             return
         self.follow_btn.setEnabled(False)
         w = FollowArtistWorker(self.provider, self.db, self.artist_id, not self.is_followed)
@@ -472,7 +501,7 @@ class OnlineImageViewerDialog(QDialog):
 
     def _on_follow_failed(self, err: str):
         self.follow_btn.setEnabled(True)
-        QMessageBox.critical(self, "关注操作失败", err)
+        error(self, "关注操作失败", err)
 
     def _download_work(self):
         if not self.provider or not self.provider.is_logged_in:
@@ -486,7 +515,7 @@ class OnlineImageViewerDialog(QDialog):
         w.start()
 
     def _on_dl_ok(self, illust_id: int, _dl: int, _sk: int):
-        self.dl_btn.setEnabled(True)
+        self.dl_btn.setEnabled(False)
         self.already_saved = True
         self.dl_btn.setText("已下载")
         self.dl_btn.setObjectName("")
@@ -498,7 +527,7 @@ class OnlineImageViewerDialog(QDialog):
     def _on_dl_failed(self, err: str):
         self.dl_btn.setEnabled(True)
         self.dl_btn.setText("下载原图并打标")
-        QMessageBox.critical(self, "下载失败", err)
+        error(self, "下载失败", err)
 
     def _load_current_page(self):
         if not self.original_urls:
@@ -655,7 +684,7 @@ class OnlineImageViewerDialog(QDialog):
     def _open_folder(self):
         local_row = self.db.get_illust_detail(self.illust_id)
         if not local_row or not local_row.get("images"):
-            QMessageBox.information(self, "提示", "未在本地找到该作品的文件记录。")
+            info(self, "提示", "未在本地找到该作品的文件记录。")
             return
         target_path = None
         for im in local_row["images"]:
@@ -671,7 +700,7 @@ class OnlineImageViewerDialog(QDialog):
                     target_path = p_any
                     break
         if target_path is None:
-            QMessageBox.information(self, "提示", "本地图片文件不存在或已被移动。")
+            info(self, "提示", "本地图片文件不存在或已被移动。")
             return
         target = target_path.resolve()
         if sys.platform.startswith("win"):

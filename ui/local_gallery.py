@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QSplitter,
@@ -22,7 +21,9 @@ from PySide6.QtWidgets import (
 )
 
 import config as _cfg
+from ui import theme
 from ui.artwork_label import ArtworkLabel
+from ui.dialogs import ask, error, info, success
 from ui.image_viewer import ImageViewerDialog
 from ui.music_icons import music_icon
 from workers import UpdateTagsWorker
@@ -33,10 +34,10 @@ PAGE_SIZE = 60
 MEMORY_CACHE_MAX = 300
 
 ORIENT_BADGE = {
-    "landscape": ("横图", "#1e4b3a", "#6ee7b7"),
-    "portrait": ("竖图", "#3c2f5c", "#c4b5fd"),
-    "square": ("方图", "#4a3b1f", "#fcd34d"),
-    "unknown": ("未知", "#2b323d", "#9aa7b8"),
+    "landscape": "横图",
+    "portrait": "竖图",
+    "square": "方图",
+    "unknown": "未知",
 }
 
 
@@ -98,59 +99,48 @@ class LocalIllustCard(QFrame):
         self.thumb_lbl = ArtworkLabel("加载中…")
         self.thumb_lbl.setFixedSize(200, 178)
         self.thumb_lbl.setAlignment(Qt.AlignCenter)
-        self.thumb_lbl.setStyleSheet(
-            "background: transparent; border-radius: 10px; color: #aaa7b0; font-size: 11px;"
-        )
+        self.thumb_lbl.setProperty("role", "hint")
         if cached_pixmap is not None and not cached_pixmap.isNull():
             self.set_pixmap(cached_pixmap)
         layout.addWidget(self.thumb_lbl)
 
         # Badges row
         badge_row = QHBoxLayout()
-        badge_row.setSpacing(4)
-        o_text, o_bg, o_fg = ORIENT_BADGE.get(
-            illust.get("orientation", "unknown"), ORIENT_BADGE["unknown"]
-        )
-        orient_lbl = QLabel(o_text)
-        orient_lbl.setStyleSheet(
-            f"background-color: {o_bg}; color: {o_fg}; "
-            "border-radius: 4px; padding: 1px 6px; font-size: 11px; font-weight: 600;"
-        )
+        badge_row.setSpacing(5)
+        orient_key = illust.get("orientation", "unknown")
+        if orient_key not in ORIENT_BADGE:
+            orient_key = "unknown"
+        orient_lbl = QLabel(ORIENT_BADGE[orient_key])
+        orient_lbl.setProperty("badge", orient_key)
         badge_row.addWidget(orient_lbl)
 
         page_count = int(illust.get("page_count", 1) or 1)
         if page_count > 1:
             p_lbl = QLabel(f"{page_count}P")
-            p_lbl.setStyleSheet(
-                "background-color: #1f334a; color: #7dd3fc; "
-                "border-radius: 4px; padding: 1px 6px; font-size: 11px;"
-            )
+            p_lbl.setProperty("badge", "pages")
             badge_row.addWidget(p_lbl)
 
         if illust.get("x_restrict", 0) > 0:
             r_lbl = QLabel("R-18")
-            r_lbl.setStyleSheet(
-                "background-color: #5c1f2e; color: #fda4af; "
-                "border-radius: 4px; padding: 1px 6px; font-size: 11px; font-weight: 600;"
-            )
+            r_lbl.setProperty("badge", "r18")
             badge_row.addWidget(r_lbl)
 
         if illust.get("is_bookmarked", 0):
             h_lbl = QLabel("♥")
-            h_lbl.setStyleSheet("color: #ff4d7e; font-size: 13px; font-weight: 700;")
+            h_lbl.setProperty("badge", "heart")
             h_lbl.setToolTip("已收藏")
             badge_row.addWidget(h_lbl)
 
         badge_row.addStretch()
         id_lbl = QLabel(f"#{self.illust_id}")
-        id_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
+        id_lbl.setProperty("badge", "id")
         badge_row.addWidget(id_lbl)
         layout.addLayout(badge_row)
 
         # Title
         title = illust.get("title", "") or "无标题"
         title_lbl = QLabel(title)
-        title_lbl.setStyleSheet("color: #f1f5f9; font-weight: 600; font-size: 12px;")
+        title_lbl.setProperty("role", "cardTitle")
         title_lbl.setMaximumWidth(200)
         elided_title = title_lbl.fontMetrics().elidedText(title, Qt.ElideRight, 198)
         title_lbl.setText(elided_title)
@@ -160,7 +150,7 @@ class LocalIllustCard(QFrame):
         # Artist
         artist = illust.get("artist_name", "")
         artist_lbl = QLabel(artist)
-        artist_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        artist_lbl.setProperty("role", "hint")
         artist_lbl.setText(
             artist_lbl.fontMetrics().elidedText(artist, Qt.ElideRight, 198)
         )
@@ -172,7 +162,7 @@ class LocalIllustCard(QFrame):
         if len(tags) > 4:
             tag_str += f" +{len(tags)-4}"
         tag_lbl = QLabel(tag_str or "无标签")
-        tag_lbl.setStyleSheet("color: #c0c4d4; font-size: 11px;")
+        tag_lbl.setProperty("role", "caption")
         tag_lbl.setText(
             tag_lbl.fontMetrics().elidedText(tag_lbl.text(), Qt.ElideRight, 198)
         )
@@ -204,6 +194,7 @@ class LocalGalleryWidget(QWidget):
         self.excluded_tags: Set[str] = set()
         self.current_results: List[dict] = []
         self.current_page: int = 0
+        self._has_next_page: bool = False
         self.card_widgets: List[LocalIllustCard] = []
         self.cards_by_id: Dict[int, LocalIllustCard] = {}
         self._mem_cache: "OrderedDict[int, QPixmap]" = OrderedDict()
@@ -227,7 +218,7 @@ class LocalGalleryWidget(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
+        root.setContentsMargins(6, 6, 6, 4)
         root.setSpacing(10)
 
         # Top toolbar
@@ -283,11 +274,11 @@ class LocalGalleryWidget(QWidget):
         # Stats & active tag chips row
         self.info_row = QHBoxLayout()
         self.stats_label = QLabel("已下载 0 件作品")
-        self.stats_label.setStyleSheet("color: #9aa7b8; font-size: 12px;")
+        self.stats_label.setProperty("role", "muted")
         self.info_row.addWidget(self.stats_label)
         self.info_row.addSpacing(12)
         self.active_tags_label = QLabel("")
-        self.active_tags_label.setStyleSheet("color: #4db8ff; font-size: 12px;")
+        self.active_tags_label.setProperty("role", "accent")
         self.info_row.addWidget(self.active_tags_label)
         self.info_row.addStretch()
         self.clear_tags_btn = QPushButton("清除标签筛选")
@@ -301,18 +292,18 @@ class LocalGalleryWidget(QWidget):
 
         tag_panel = QFrame()
         tag_panel.setObjectName("localTagPanel")
-        tag_panel.setFixedWidth(230)
+        tag_panel.setFixedWidth(236)
         tag_layout = QVBoxLayout(tag_panel)
-        tag_layout.setContentsMargins(10, 10, 10, 10)
+        tag_layout.setContentsMargins(12, 12, 12, 12)
         tag_layout.setSpacing(8)
 
         tag_header = QLabel("标签筛选")
-        tag_header.setStyleSheet("font-weight: 600; color: #e6ecf5;")
+        tag_header.setProperty("role", "section")
         tag_layout.addWidget(tag_header)
 
         tag_hint = QLabel("点击：1次包含 [+] · 2次排除 [-] · 3次取消")
         tag_hint.setWordWrap(True)
-        tag_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        tag_hint.setProperty("role", "hint")
         tag_layout.addWidget(tag_hint)
 
         self.tag_search_edit = QLineEdit()
@@ -350,7 +341,8 @@ class LocalGalleryWidget(QWidget):
         self.prev_page_btn = QPushButton("← 上一页")
         self.prev_page_btn.clicked.connect(self._prev_page)
         self.page_info_lbl = QLabel("第 1 页")
-        self.page_info_lbl.setStyleSheet("color: #9aa7b8; padding: 0 12px;")
+        self.page_info_lbl.setProperty("role", "muted")
+        self.page_info_lbl.setContentsMargins(10, 0, 10, 0)
         self.next_page_btn = QPushButton("下一页 →")
         self.next_page_btn.clicked.connect(self._next_page)
         page_bar.addWidget(self.prev_page_btn)
@@ -383,15 +375,15 @@ class LocalGalleryWidget(QWidget):
         base = name + (f" ({trans})" if trans else "") + f"  [{cnt}]"
         if name in self.selected_tags:
             item.setText(f"[+] {base}")
-            item.setForeground(QColor("#7dd3fc"))
-            item.setBackground(QColor("#102a43"))
+            item.setForeground(QColor("#9BD4FF"))
+            item.setBackground(QColor(10, 132, 255, 52))
         elif name in self.excluded_tags:
             item.setText(f"[-] {base}")
-            item.setForeground(QColor("#fda4af"))
-            item.setBackground(QColor("#3d1622"))
+            item.setForeground(QColor("#FFA8A0"))
+            item.setBackground(QColor(255, 69, 58, 44))
         else:
             item.setText(base)
-            item.setForeground(QColor("#d5e2f2"))
+            item.setForeground(QColor(theme.TEXT_SECONDARY))
             item.setBackground(QColor("transparent"))
 
     def refresh_tags_list(self):
@@ -449,7 +441,7 @@ class LocalGalleryWidget(QWidget):
         include_r18 = bool(self.config.get("show_r18", True))
 
         offset = self.current_page * PAGE_SIZE
-        self.current_results = self.db.query_illusts(
+        rows = self.db.query_illusts(
             selected_tags=list(self.selected_tags) if self.selected_tags else None,
             excluded_tags=list(self.excluded_tags) if self.excluded_tags else None,
             orientation=orientation,
@@ -458,9 +450,16 @@ class LocalGalleryWidget(QWidget):
             sort_by=sort_by,
             include_r18=include_r18,
             only_bookmarked=self.bookmark_filter_btn.isChecked(),
-            limit=PAGE_SIZE,
+            limit=PAGE_SIZE + 1,
             offset=offset,
         )
+        # Clamp to the last valid page if filters/downloads changed the total count.
+        if not rows and self.current_page > 0:
+            self.current_page -= 1
+            self.refresh_gallery(reset_page=False)
+            return
+        self._has_next_page = len(rows) > PAGE_SIZE
+        self.current_results = rows[:PAGE_SIZE]
 
         stats = self.db.get_stats()
         self.stats_label.setText(
@@ -468,7 +467,7 @@ class LocalGalleryWidget(QWidget):
             f"{stats['images']} 张图片（横图 {stats['landscape']} · 竖图 {stats['portrait']} · 方图 {stats['square']}）"
         )
         self.prev_page_btn.setEnabled(self.current_page > 0)
-        self.next_page_btn.setEnabled(len(self.current_results) == PAGE_SIZE)
+        self.next_page_btn.setEnabled(self._has_next_page)
         self.page_info_lbl.setText(f"第 {self.current_page + 1} 页（每页 {PAGE_SIZE} 件）")
         self._render_grid()
 
@@ -479,7 +478,7 @@ class LocalGalleryWidget(QWidget):
             self.refresh_gallery(reset_page=False)
 
     def _next_page(self):
-        if len(self.current_results) == PAGE_SIZE:
+        if self._has_next_page:
             self.current_page += 1
             self.scroll.verticalScrollBar().setValue(0)
             self.refresh_gallery(reset_page=False)
@@ -508,11 +507,11 @@ class LocalGalleryWidget(QWidget):
             empty_layout.addWidget(icon)
             title = QLabel("暂无符合条件的作品")
             title.setAlignment(Qt.AlignCenter)
-            title.setStyleSheet("color: #f0eff3; font-size: 19px; font-weight: 600;")
+            title.setProperty("role", "emptyTitle")
             empty_layout.addWidget(title)
             hint = QLabel("调整筛选条件，或从在线探索中下载作品。")
             hint.setAlignment(Qt.AlignCenter)
-            hint.setStyleSheet("color: #b0b0bc; font-size: 13px;")
+            hint.setProperty("role", "emptyHint")
             empty_layout.addWidget(hint)
             self.grid_layout.addWidget(empty, 0, 0)
             return
@@ -577,7 +576,7 @@ class LocalGalleryWidget(QWidget):
 
     def start_update_tags(self):
         if not self.client.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先点击左下角「登录 Pixiv」后再更新标签。")
+            info(self, "需要登录", "请先点击左下角「登录 Pixiv」后再更新标签。")
             return
         if self._tag_worker and self._tag_worker.isRunning():
             self._tag_worker.stop()
@@ -586,16 +585,15 @@ class LocalGalleryWidget(QWidget):
 
         ids = self.db.get_all_illust_ids()
         if not ids:
-            QMessageBox.information(self, "提示", "本地还没有已下载的作品可更新标签。")
+            info(self, "提示", "本地还没有已下载的作品可更新标签。")
             return
 
-        ans = QMessageBox.question(
+        if not ask(
             self,
             "更新标签",
             f"确定从 Pixiv 重新拉取全部已下载作品（{len(ids)} 件）的最新标签吗？",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if ans != QMessageBox.Yes:
+            ok_text="开始更新",
+        ):
             return
 
         delay = float(self.config.get("request_delay_sec", 0.45))
@@ -611,6 +609,21 @@ class LocalGalleryWidget(QWidget):
     def _on_update_done(self, summary: dict):
         self.update_tags_btn.setText("更新标签")
         self.progress_changed.emit(0, 0, "标签更新完成")
+        self.refresh_all()
+        success(
+            self,
+            "更新标签完成",
+            f"共检查：{summary['checked']} 件作品\n"
+            f"标签有新增的作品：{summary['updated_works']} 件\n"
+            f"新增标签总数：{summary['added_tags']} 个\n"
+            f"失败：{summary['errors']} 件",
+        )
+
+    def is_busy(self) -> bool:
+        worker = self._tag_worker
+        if worker is not None and worker.isRunning():
+            return True
+        return self._pool.activeThreadCount() > 0
 
     def shutdown(self, timeout_ms: int = 2000):
         """Stop background tag update worker and thumbnail pool cleanly on exit."""
@@ -620,30 +633,16 @@ class LocalGalleryWidget(QWidget):
             worker.wait(timeout_ms)
         self._pool.clear()
         self._pool.waitForDone(timeout_ms)
-        self.refresh_all()
-        QMessageBox.information(
-            self,
-            "更新标签完成",
-            f"共检查：{summary['checked']} 件作品\n"
-            f"标签有新增的作品：{summary['updated_works']} 件\n"
-            f"新增标签总数：{summary['added_tags']} 个\n"
-            f"失败：{summary['errors']} 件",
-        )
 
     def _on_update_failed(self, err: str):
         self.update_tags_btn.setText("更新标签")
         self.progress_changed.emit(0, 0, "")
-        QMessageBox.critical(self, "更新标签失败", err)
+        error(self, "更新标签失败", err)
 
     def _search_tag_locally(self, tag_name: str):
         self.search_edit.setText(tag_name)
         self.refresh_gallery(reset_page=True)
 
     def _on_bookmark_filter_toggled(self, checked: bool):
-        if checked:
-            self.bookmark_filter_btn.setStyleSheet(
-                "QPushButton { background-color: #6b1d36; color: #fda4af; border: 1px solid #f43f5e; font-weight: 600; }"
-            )
-        else:
-            self.bookmark_filter_btn.setStyleSheet("")
+        theme.set_prop(self.bookmark_filter_btn, "variant", "pink" if checked else "")
         self.refresh_gallery(reset_page=True)

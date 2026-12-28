@@ -56,6 +56,7 @@ class BackgroundRenderer:
         self._source_key = None
         self._source_image = None
         self._image_mean = None
+        self._ambient = (36, 37, 42)
         self._scrim = 0
         self.color = QColor("#24252a")
         self.opacity = 0.75
@@ -100,9 +101,14 @@ class BackgroundRenderer:
         base = (self.color.red(), self.color.green(), self.color.blue())
         image = self._image_mean or base
         rgb = [a * (1 - self.opacity) + b * self.opacity for a, b in zip(base, image)]
+        self._ambient = tuple(max(0, min(255, int(round(v)))) for v in rgb)
         brightness = sum(c * w for c, w in zip(rgb, (0.2126, 0.7152, 0.0722)))
         # Keep light backgrounds readable with the app's light foreground text.
         self._scrim = max(0, min(180, round(255 * (brightness - 105) / max(1, brightness - 18))))
+
+    def ambient_color(self):
+        """Effective background colour (base blended with the image mean)."""
+        return self._ambient
 
     def paint(self, painter, rect):
         target = QRectF(rect)

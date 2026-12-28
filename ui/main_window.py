@@ -15,6 +15,8 @@ from ui.download_manager import DownloadManagerWidget
 from ui.local_gallery import LocalGalleryWidget
 from ui.online_browser import OnlineBrowserWidget
 from ui.settings_dialog import SettingsDialog
+from ui.dialogs import info as show_info
+from ui.rollback_dialog import RollbackDialog
 from ui.sidebar import NavigationSidebar
 from ui.styles import apply_glass_style
 from ui.update_dialog import CheckGithubUpdateThread, UpdateDialog
@@ -32,6 +34,8 @@ class MainWindow(FramelessMainWindow):
         self.db = Database(DB_PATH)
         self.registry = create_default_registry(proxy=self.config.get("proxy", ""))
         self.pixiv_provider = self.registry.get("pixiv")
+        if self.pixiv_provider is not None and hasattr(self.pixiv_provider, "client"):
+            self.pixiv_provider.client.set_token_update_callback(self._on_pixiv_token_refreshed)
         sources = self.registry.list_all()
         saved_source = self.config.get("active_source", "pixiv")
         self.source_id = saved_source if self.registry.get(saved_source) else sources[0].source_id
@@ -48,7 +52,11 @@ class MainWindow(FramelessMainWindow):
 
     def _apply_appearance(self, options):
         self.background_renderer.configure(options)
-        apply_glass_style(options["background_glass"])
+        apply_glass_style(
+            options["background_glass"],
+            ambient=self.background_renderer.ambient_color(),
+            blur_radius=options.get("background_blur_radius", 24),
+        )
         self.update()
         return self.background_renderer
 
@@ -64,24 +72,24 @@ class MainWindow(FramelessMainWindow):
         central.setMouseTracking(True)
         self.setCentralWidget(central)
         frame = QVBoxLayout(central)
-        frame.setContentsMargins(5, 5, 5, 5)
+        frame.setContentsMargins(7, 4, 7, 7)
         frame.setSpacing(0)
         self.title_bar = WindowTitleBar(self, APP_VERSION)
         frame.addWidget(self.title_bar)
         body = QWidget()
         outer = QHBoxLayout(body)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        outer.setSpacing(10)
         frame.addWidget(body, 1)
         self.sidebar = NavigationSidebar(self.registry, self.config, self.source_id)
         outer.addWidget(self.sidebar)
 
         content = QWidget()
         column = QVBoxLayout(content)
-        column.setContentsMargins(24, 20, 24, 8)
+        column.setContentsMargins(14, 12, 14, 6)
         column.setSpacing(12)
         heading = QVBoxLayout()
-        heading.setSpacing(2)
+        heading.setSpacing(3)
         self.page_title = QLabel()
         self.page_title.setObjectName("pageTitle")
         self.page_subtitle = QLabel()
@@ -104,6 +112,7 @@ class MainWindow(FramelessMainWindow):
         self.sidebar.login_requested.connect(self._open_login)
         self.sidebar.settings_requested.connect(self._open_settings)
         self.sidebar.update_requested.connect(self._open_update_dialog)
+        self.sidebar.rollback_requested.connect(self._open_rollback_dialog)
         self.local_page.progress_changed.connect(self._update_status_progress)
         self.local_page.open_artist_online.connect(self._open_artist_online)
         self.online_page.illust_downloaded.connect(lambda _id: self.local_page.refresh_all())
@@ -210,14 +219,13 @@ class MainWindow(FramelessMainWindow):
         provider = self.registry.get(source_id)
         if not provider:
             return
-        from PySide6.QtWidgets import QMessageBox
         worker = self._restore_workers.get(source_id)
         if worker and worker.isRunning():
-            QMessageBox.information(self, "正在登录", f"{provider.display_name} 正在恢复登录。")
+            show_info(self, "正在登录", f"{provider.display_name} 正在恢复登录。")
             return
         dialog = provider.create_login_dialog(SourceAccountConfig(self.config, source_id), self)
         if dialog is None:
-            QMessageBox.information(self, "账号", f"{provider.display_name} 尚未提供登录界面。")
+            show_info(self, "账号", f"{provider.display_name} 尚未提供登录界面。")
             return
         dialog.logged_in.connect(lambda info: self._on_logged_in(source_id, info))
         dialog.exec()
@@ -239,11 +247,42 @@ class MainWindow(FramelessMainWindow):
         if source_id == "pixiv" and self.download_page.resume_pending_task_if_any():
             self.statusBar().showMessage("已恢复上次未完成的 Pixiv 下载任务", 8000)
 
+    def _on_pixiv_token_refreshed(self, token: str):
+        """Persist a rotated Pixiv refresh_token so the next launch stays logged in."""
+        if not token:
+            return
+        try:
+            SourceAccountConfig(self.config, "pixiv").set("refresh_token", token, auto_save=True)
+        except Exception:
+            pass
+
+    def _is_busy_for_migration(self) -> bool:
+        for page in (self.download_page, self.local_page, self.online_page):
+            try:
+                if hasattr(page, "is_busy") and page.is_busy():
+                    return True
+            except Exception:
+                pass
+        for worker in self._restore_workers.values():
+            try:
+                if worker is not None and worker.isRunning():
+                    return True
+            except RuntimeError:
+                pass
+        return False
+
     def _open_settings(self):
-        dialog = SettingsDialog(self.config, self.registry, db=self.db, parent=self,
-                                appearance_preview=self._apply_appearance)
+        dialog = SettingsDialog(
+            self.config,
+            self.registry,
+            db=self.db,
+            parent=self,
+            appearance_preview=self._apply_appearance,
+            busy_check=self._is_busy_for_migration,
+        )
         if dialog.exec():
             self.registry.set_proxy_all(self.config.get("proxy", ""))
+            self.download_page.reload_options_from_config()
             self.local_page.refresh_all()
             if self.online_page.current_mode != "following_artists" and self.online_page.items:
                 self.online_page._rerender_filtered_items()
@@ -251,6 +290,11 @@ class MainWindow(FramelessMainWindow):
     def _open_update_dialog(self):
         dialog = UpdateDialog(self.config, initial_info=self._latest_update_info,
                               on_before_restart=self._shutdown_workers, parent=self)
+        dialog.exec()
+        self._refresh_update_btn_label()
+
+    def _open_rollback_dialog(self):
+        dialog = RollbackDialog(self.config, on_before_restart=self._shutdown_workers, parent=self)
         dialog.exec()
         self._refresh_update_btn_label()
 

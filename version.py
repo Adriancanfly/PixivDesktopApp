@@ -1,4 +1,4 @@
-APP_VERSION = "1.16.0"
+APP_VERSION = "1.17.0"
 APP_NAME = "Pixiv 画廊助手"
 
 # 内置 GitHub 更新仓库（用户无需查看或填写）

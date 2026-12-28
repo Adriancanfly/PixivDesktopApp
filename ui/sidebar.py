@@ -25,6 +25,7 @@ class NavigationSidebar(QFrame):
     login_requested = Signal(str)
     settings_requested = Signal()
     update_requested = Signal()
+    rollback_requested = Signal()
 
     def __init__(self, registry, config, source_id, parent=None):
         super().__init__(parent)
@@ -32,25 +33,25 @@ class NavigationSidebar(QFrame):
         self.config = config
         self.source_id = source_id
         self.setObjectName("sidebar")
-        self.setFixedWidth(232)
+        self.setFixedWidth(244)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 22, 16, 16)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 18, 14, 14)
+        layout.setSpacing(7)
 
         brand = QHBoxLayout()
-        brand.setSpacing(10)
+        brand.setSpacing(11)
         mark = QLabel()
         mark.setObjectName("brandMark")
-        mark.setFixedSize(36, 36)
+        mark.setFixedSize(38, 38)
         mark.setAlignment(Qt.AlignCenter)
-        mark.setPixmap(music_icon("brand", "#ffffff").pixmap(23, 23))
+        mark.setPixmap(music_icon("brand", "#ffffff").pixmap(24, 24))
         brand.addWidget(mark)
         title = QLabel("画廊")
         title.setObjectName("brandLabel")
         brand.addWidget(title)
         brand.addStretch()
         layout.addLayout(brand)
-        layout.addSpacing(14)
+        layout.addSpacing(16)
 
         layout.addWidget(self._caption("站点"))
         self.source_button = self._menu_button("sourceButton", "source")
@@ -71,12 +72,12 @@ class NavigationSidebar(QFrame):
             button = QPushButton(label)
             button.setObjectName("navBtn")
             button.setCheckable(True)
-            button.setIcon(music_icon(icon))
-            button.setIconSize(QSize(20, 20))
+            button.setIcon(music_icon(icon, "#C2C5D1"))
+            button.setIconSize(QSize(19, 19))
             button.setCursor(Qt.PointingHandCursor)
             button.clicked.connect(lambda _checked=False, i=index: self.page_changed.emit(i))
             button.toggled.connect(lambda checked, b=button, n=icon: b.setIcon(
-                music_icon(n, "#f0eff3" if checked else "#b9bdca")))
+                music_icon(n, "#FFFFFF" if checked else "#C2C5D1")))
             self.group.addButton(button)
             self.nav_buttons.append(button)
             layout.addWidget(button)
@@ -85,19 +86,24 @@ class NavigationSidebar(QFrame):
         for label, icon, signal in (
             ("设置", "settings", self.settings_requested),
             ("软件更新", "update", self.update_requested),
+            ("版本回退", "rollback", self.rollback_requested),
         ):
             button = QPushButton(label)
             button.setObjectName("navBtn")
-            button.setIcon(music_icon(icon))
+            button.setIcon(music_icon(icon, "#C2C5D1"))
+            button.setIconSize(QSize(19, 19))
             button.setCursor(Qt.PointingHandCursor)
             button.clicked.connect(lambda _checked=False, s=signal: s.emit())
             layout.addWidget(button)
             if icon == "update":
                 self.update_button = button
+            elif icon == "rollback":
+                self.rollback_button = button
 
         divider = QFrame()
         divider.setObjectName("sideDivider")
         divider.setFixedHeight(1)
+        layout.addSpacing(4)
         layout.addWidget(divider)
         layout.addWidget(self._caption("账号"))
         self.account_button = self._menu_button("accountButton", "account")

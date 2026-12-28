@@ -10,6 +10,7 @@ _PATHS = {
     "account": '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-5 3.6-8 8-8s8 3 8 8"/>',
     "source": '<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/>',
     "update": '<path d="M20 8a8.5 8.5 0 1 0 1 7M20 3v5h-5"/>',
+    "rollback": '<path d="M4 8a8.5 8.5 0 1 1-.2 6.5M4 3v5h5"/><path d="M12 8v4l3 2"/>',
     "brand": '<path d="M4 16 10 5l4 7 3-5 4 9H4z" fill="white" stroke="none"/><circle cx="17" cy="5" r="2" fill="white" stroke="none"/>',
     "minimize": '<path d="M5 12h14"/>',
     "maximize": '<rect x="5" y="5" width="14" height="14" rx="1.5"/>',

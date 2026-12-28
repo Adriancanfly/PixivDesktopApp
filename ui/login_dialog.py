@@ -2,12 +2,10 @@ import webbrowser
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
     QTabWidget,
     QVBoxLayout,
@@ -20,30 +18,31 @@ from pixiv_client import (
     exchange_code_for_token,
     extract_code_from_input,
 )
+from ui.dialogs import error, warn
+from ui.glass import GlassDialog
 from workers import LoginWorker
 
 
-class LoginDialog(QDialog):
+class LoginDialog(GlassDialog):
     logged_in = Signal(dict)
 
     def __init__(self, client, config, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, title="登录 Pixiv", resizable=False)
         self.client = client
         self.config = config
         self._code_verifier = ""
         self._worker = None
 
-        self.setWindowTitle("登录 Pixiv")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
         self._build_ui()
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 22)
+        layout = self.body_layout
+        layout.setContentsMargins(24, 6, 24, 22)
         layout.setSpacing(14)
 
         title = QLabel("Pixiv 账号")
-        title.setObjectName("pageTitle")
+        title.setProperty("role", "dialogTitle")
         layout.addWidget(title)
 
         intro = QLabel(
@@ -77,7 +76,7 @@ class LoginDialog(QDialog):
             "3. 粘贴到下方输入框并点击「换取 Token 并登录」。"
         )
         guide.setWordWrap(True)
-        guide.setStyleSheet("color: #cbd5e1; line-height: 1.5;")
+        guide.setProperty("role", "body")
         pkce_layout.addWidget(guide)
 
         open_btn = QPushButton("打开 Pixiv 网页登录")
@@ -113,8 +112,11 @@ class LoginDialog(QDialog):
         layout.addWidget(tabs)
 
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: #c0c4d4;")
+        self.status_label.setProperty("role", "muted")
+        navigation_hint = QLabel("提示：登录凭证仅保存在本地，不会上传。")
+        navigation_hint.setProperty("role", "hint")
         layout.addWidget(self.status_label)
+        layout.addWidget(navigation_hint)
 
     def _open_oauth_page(self):
         verifier, challenge = create_pkce_pair()
@@ -125,11 +127,11 @@ class LoginDialog(QDialog):
 
     def _exchange_code_and_login(self):
         if not self._code_verifier:
-            QMessageBox.warning(self, "提示", "请先点击「打开 Pixiv 网页登录」。")
+            warn(self, "提示", "请先点击「打开 Pixiv 网页登录」。")
             return
         code = extract_code_from_input(self.code_edit.text())
         if not code:
-            QMessageBox.warning(self, "提示", "请粘贴有效的授权 code 或回调链接。")
+            warn(self, "提示", "请粘贴有效的授权 code 或回调链接。")
             return
         proxy = self.proxy_edit.text().strip()
         self.config.set("proxy", proxy)
@@ -145,13 +147,13 @@ class LoginDialog(QDialog):
         except Exception as e:
             self.exchange_btn.setEnabled(True)
             self.status_label.setText("")
-            QMessageBox.critical(self, "换取 Token 失败", str(e))
+            error(self, "换取 Token 失败", str(e))
 
     def _login_with_token(self):
         rt = self.token_edit.text().strip()
         proxy = self.proxy_edit.text().strip()
         if not rt:
-            QMessageBox.warning(self, "提示", "请输入 Refresh Token。")
+            warn(self, "提示", "请输入 Refresh Token。")
             return
         self.config.set("proxy", proxy)
         self._start_login_worker(rt, proxy)
@@ -177,4 +179,4 @@ class LoginDialog(QDialog):
         self.token_login_btn.setEnabled(True)
         self.exchange_btn.setEnabled(True)
         self.status_label.setText("")
-        QMessageBox.critical(self, "登录失败", f"无法登录 Pixiv：\n{err}")
+        error(self, "登录失败", f"无法登录 Pixiv：\n{err}")

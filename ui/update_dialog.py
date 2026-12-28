@@ -7,20 +7,20 @@ from typing import Optional
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
-    QVBoxLayout,
 )
 
+from ui import theme
+from ui.dialogs import ask, error
+from ui.glass import GlassDialog
 from updater import (
     BACKUPS_DIR,
     UPDATES_DIR,
@@ -98,7 +98,7 @@ class _ApplyUpdateThread(QThread):
             self.failed.emit(str(e))
 
 
-class UpdateDialog(QDialog):
+class UpdateDialog(GlassDialog):
     def __init__(
         self,
         config=None,
@@ -106,34 +106,32 @@ class UpdateDialog(QDialog):
         on_before_restart=None,
         parent=None,
     ):
-        super().__init__(parent)
+        super().__init__(parent, title="软件更新", resizable=True)
         self.config = config
         self._latest_info: Optional[dict] = initial_info
         self._on_before_restart = on_before_restart
         self._worker = None
-        self.setWindowTitle("软件更新")
-        self.setMinimumSize(600, 520)
+        self.setMinimumSize(620, 560)
         self._build_ui()
         self._refresh_pending()
         if initial_info:
             self._show_check_result(initial_info)
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        layout = self.body_layout
+        layout.setContentsMargins(22, 6, 22, 20)
+        layout.setSpacing(12)
 
         # --- Section 1: Online Auto-Update (repo is hardcoded, hidden from user) ---
         online_box = QFrame()
-        online_box.setStyleSheet(
-            "QFrame { background-color: #10141a; border: 1px solid #242d3a; border-radius: 8px; }"
-        )
+        online_box.setObjectName("onlineBox")
         o_layout = QVBoxLayout(online_box)
-        o_layout.setContentsMargins(14, 12, 14, 12)
-        o_layout.setSpacing(8)
+        o_layout.setContentsMargins(16, 14, 16, 14)
+        o_layout.setSpacing(9)
 
         top_row = QHBoxLayout()
         header = QLabel(f"当前版本：v{APP_VERSION}")
-        header.setStyleSheet("font-size: 16px; font-weight: 700; color: #4db8ff; border: none;")
+        header.setProperty("role", "title")
         top_row.addWidget(header)
         top_row.addStretch()
 
@@ -144,14 +142,14 @@ class UpdateDialog(QDialog):
         o_layout.addLayout(top_row)
 
         self.status_lbl = QLabel("点击「检查更新」检测是否有新版本可用。")
+        self.status_lbl.setObjectName("statusLabel")
         self.status_lbl.setWordWrap(True)
-        self.status_lbl.setStyleSheet("color: #9aa7b8; font-size: 12px; border: none;")
+        self.status_lbl.setProperty("tone", "muted")
         o_layout.addWidget(self.status_lbl)
 
         opt_row = QHBoxLayout()
         self.auto_cb = QCheckBox("启动软件时自动检查更新")
         self.auto_cb.setChecked(bool(self.config.get("auto_check_update", True)) if self.config else True)
-        self.auto_cb.setStyleSheet("border: none;")
         self.auto_cb.toggled.connect(self._save_prefs)
         opt_row.addWidget(self.auto_cb)
         opt_row.addStretch()
@@ -183,7 +181,7 @@ class UpdateDialog(QDialog):
         # --- Section 2: Offline local zip fallback ---
         list_header = QHBoxLayout()
         local_lbl = QLabel("离线更新包（updates/ 文件夹）：")
-        local_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        local_lbl.setProperty("role", "muted")
         list_header.addWidget(local_lbl)
         list_header.addStretch()
         refresh_btn = QPushButton("刷新")
@@ -218,7 +216,7 @@ class UpdateDialog(QDialog):
         layout.addLayout(btn_row)
 
         tip = QLabel("更新会自动备份旧文件，绝不会覆盖登录凭证、图片和标签数据库。")
-        tip.setStyleSheet("color: #64748b; font-size: 11px;")
+        tip.setProperty("role", "hint")
         layout.addWidget(tip)
 
     def _save_prefs(self):
@@ -230,7 +228,7 @@ class UpdateDialog(QDialog):
         self.install_btn.setVisible(False)
         self.open_rel_btn.setVisible(False)
         self.status_lbl.setText("正在检查最新版本…")
-        self.status_lbl.setStyleSheet("color: #9aa7b8; font-size: 12px; border: none;")
+        theme.set_prop(self.status_lbl, "tone", "muted")
         proxy = self.config.get("proxy", "") if self.config else ""
 
         worker = CheckGithubUpdateThread(UPDATE_GITHUB_REPO, proxy=proxy)
@@ -247,9 +245,7 @@ class UpdateDialog(QDialog):
             self.status_lbl.setText(
                 f"发现新版本 v{info['latest_version']}（当前 v{info['current_version']}）"
             )
-            self.status_lbl.setStyleSheet(
-                "color: #6ee7b7; font-size: 13px; font-weight: 600; border: none;"
-            )
+            theme.set_prop(self.status_lbl, "tone", "success")
             self.install_btn.setVisible(bool(info.get("download_url")))
             self.log_view.setPlainText(
                 f"【{info['release_name']}】\n\n{info.get('notes') or '（暂无更新说明）'}"
@@ -258,13 +254,13 @@ class UpdateDialog(QDialog):
             self.status_lbl.setText(
                 f"当前已是最新版本（v{info['current_version']}）。"
             )
-            self.status_lbl.setStyleSheet("color: #9aa7b8; font-size: 12px; border: none;")
+            theme.set_prop(self.status_lbl, "tone", "muted")
             self.install_btn.setVisible(False)
 
     def _on_check_failed(self, err: str):
         self.check_btn.setEnabled(True)
         self.status_lbl.setText(f"检查更新失败：{err}")
-        self.status_lbl.setStyleSheet("color: #fda4af; font-size: 12px; border: none;")
+        theme.set_prop(self.status_lbl, "tone", "danger")
 
     def _open_release_page(self):
         if self._latest_info and self._latest_info.get("html_url"):
@@ -274,12 +270,12 @@ class UpdateDialog(QDialog):
         if not self._latest_info or not self._latest_info.get("download_url"):
             return
         ver = self._latest_info.get("latest_version", "")
-        if QMessageBox.question(
+        if not ask(
             self,
             "确认更新",
             f"即将下载并自动安装 v{ver}，原文件会自动备份。\n确定继续吗？",
-            QMessageBox.Yes | QMessageBox.No,
-        ) != QMessageBox.Yes:
+            ok_text="下载并更新",
+        ):
             return
 
         self._set_busy(True)
@@ -355,7 +351,7 @@ class UpdateDialog(QDialog):
         try:
             info = inspect_update_zip(zip_path)
         except Exception as e:
-            QMessageBox.critical(self, "无效的更新包", str(e))
+            error(self, "无效的更新包", str(e))
             return
 
         ver_tip = f"v{info['new_version']}" if info["new_version"] else "增量补丁"
@@ -365,7 +361,7 @@ class UpdateDialog(QDialog):
             f"• 自动跳过 {info['skipped_count']} 个受保护的数据/缓存文件\n"
             f"• 原有文件会自动备份到 backups/ 目录"
         )
-        if QMessageBox.question(self, "确认更新", msg, QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+        if not ask(self, "确认更新", msg, ok_text="安装更新"):
             return
 
         self._set_busy(True)
@@ -385,20 +381,21 @@ class UpdateDialog(QDialog):
         self._refresh_pending()
         ver = f"v{summary['new_version']}" if summary.get("new_version") else "最新版本"
         self.log_view.appendPlainText(f"=== 更新成功！共更新 {summary['updated_count']} 个文件 ===")
-        if QMessageBox.question(
+        if ask(
             self,
             "更新完成",
             f"已成功更新到 {ver}（更新了 {summary['updated_count']} 个文件）。\n"
             "是否立即重启软件以应用新版本？",
-            QMessageBox.Yes | QMessageBox.No,
-        ) == QMessageBox.Yes:
+            ok_text="立即重启",
+            cancel_text="稍后",
+        ):
             restart_app(before_exit=self._on_before_restart)
 
     def _on_failed(self, err: str):
         self._set_busy(False)
         self.dl_bar.setVisible(False)
         self.log_view.appendPlainText(f"更新失败：{err}")
-        QMessageBox.critical(self, "更新失败", err)
+        error(self, "更新失败", err)
 
     @staticmethod
     def _open_dir(path: Path):

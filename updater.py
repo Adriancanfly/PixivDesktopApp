@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -238,6 +239,28 @@ def inspect_update_zip(zip_path: Path) -> dict:
     }
 
 
+def _read_version_file() -> str:
+    """Read APP_VERSION from the on-disk version.py (or empty string)."""
+    try:
+        raw = (APP_DIR / "version.py").read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']', raw)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return ""
+
+
+def _write_manifest(backup_dir: Path, payload: dict):
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        (backup_dir / "manifest.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
 def apply_update_zip(
     zip_path: Path,
     log_cb=None,
@@ -255,12 +278,18 @@ def apply_update_zip(
         raise FileNotFoundError(f"找不到更新包：{zip_path}")
 
     req_before = (APP_DIR / "requirements.txt").read_bytes() if (APP_DIR / "requirements.txt").exists() else b""
+    from_version = _read_version_file()
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_dir = BACKUPS_DIR / f"backup_{timestamp}"
+    suffix = 1
+    while backup_dir.exists():
+        suffix += 1
+        backup_dir = BACKUPS_DIR / f"backup_{timestamp}_{suffix}"
     backup_dir.mkdir(parents=True, exist_ok=True)
 
     updated_files: List[str] = []
+    created_files: List[str] = []
     skipped_files: List[str] = []
 
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -294,7 +323,8 @@ def apply_update_zip(
             except ValueError:
                 skipped_files.append(rel)
                 continue
-            if dest.exists():
+            existed = dest.exists()
+            if existed:
                 bkp = backup_dir / rel_path
                 bkp.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(dest, bkp)
@@ -302,7 +332,10 @@ def apply_update_zip(
             dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, open(dest, "wb") as dst:
                 shutil.copyfileobj(src, dst)
-            updated_files.append(rel)
+            if existed:
+                updated_files.append(rel)
+            else:
+                created_files.append(rel)
 
     log(f"已更新 {len(updated_files)} 个文件，跳过受保护文件 {len(skipped_files)} 个。")
     log(f"原文件已备份至：{backup_dir}")
@@ -324,6 +357,22 @@ def apply_update_zip(
         except Exception as e:
             log(f"依赖自动安装提示：{e}（重启时可重新运行 run.bat 或手动安装）")
 
+    to_version = _read_version_file() or new_version or from_version
+    _write_manifest(
+        backup_dir,
+        {
+            "kind": "update",
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "from_version": from_version,
+            "to_version": to_version,
+            "source_zip": zip_path.name,
+            "updated_files": updated_files,
+            "created_files": created_files,
+            "skipped_files": skipped_files,
+            "requirements_changed": req_changed,
+        },
+    )
+
     # Archive applied zip from updates/ folder so it won't re-appear as pending
     try:
         if zip_path.resolve().parent == UPDATES_DIR.resolve():
@@ -336,12 +385,369 @@ def apply_update_zip(
     return (
         {
             "updated_count": len(updated_files),
+            "created_count": len(created_files),
             "skipped_count": len(skipped_files),
             "backup_dir": str(backup_dir),
             "new_version": new_version,
+            "from_version": from_version,
+            "to_version": to_version,
         },
         req_changed,
     )
+
+
+# =============================================================================
+# Version rollback
+# =============================================================================
+
+def list_github_releases(
+    repo: str,
+    current_version: str,
+    proxy: str = "",
+    timeout: int = 15,
+    per_page: int = 50,
+    max_items: int = 30,
+) -> List[dict]:
+    """List GitHub Releases that are older than ``current_version`` (newest first)."""
+    clean_repo = normalize_github_repo(repo)
+    if "/" not in clean_repo:
+        raise ValueError("GitHub 仓库格式应为：用户名/仓库名（例如 yourname/PixivDesktopApp）")
+
+    api_url = f"https://api.github.com/repos/{clean_repo}/releases?per_page={int(per_page)}"
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "PixivDesktopApp-Updater",
+    }
+    resp = requests.get(api_url, headers=headers, proxies=proxies, timeout=timeout)
+    if resp.status_code == 404:
+        raise RuntimeError(
+            f"未在 GitHub 仓库 {clean_repo} 找到任何 Release（请确认仓库名正确且已发布过版本）。"
+        )
+    if not resp.ok:
+        raise RuntimeError(f"GitHub API 请求失败 (HTTP {resp.status_code})：{resp.text[:240]}")
+
+    releases: List[dict] = []
+    for item in resp.json() or []:
+        if item.get("draft"):
+            continue
+        tag_name = (item.get("tag_name") or "").strip()
+        if not tag_name or not re.match(r"^[vV]?\d", tag_name):
+            continue
+        if not is_newer_version(current_version, tag_name):
+            continue
+
+        download_url = ""
+        asset_name = ""
+        for asset in item.get("assets") or []:
+            name = asset.get("name") or ""
+            if name.lower().endswith(".zip") and asset.get("browser_download_url"):
+                download_url = asset["browser_download_url"]
+                asset_name = name
+                break
+        has_asset = bool(download_url)
+        if not download_url and item.get("zipball_url"):
+            download_url = item["zipball_url"]
+            asset_name = f"{clean_repo.replace('/', '_')}_{tag_name}.zip"
+
+        releases.append(
+            {
+                "repo": clean_repo,
+                "tag_name": tag_name,
+                "version": tag_name.lstrip("vV") or tag_name,
+                "release_name": (item.get("name") or tag_name).strip(),
+                "notes": (item.get("body") or "").strip(),
+                "html_url": item.get("html_url") or f"https://github.com/{clean_repo}/releases",
+                "published_at": (item.get("published_at") or "")[:10],
+                "prerelease": bool(item.get("prerelease")),
+                "download_url": download_url,
+                "asset_name": asset_name,
+                "has_asset": has_asset,
+            }
+        )
+        if len(releases) >= max_items:
+            break
+
+    releases.sort(key=lambda r: _split_version(r["tag_name"]), reverse=True)
+    return releases
+
+
+def _backup_dirs() -> List[Path]:
+    if not BACKUPS_DIR.exists():
+        return []
+    result = []
+    for p in BACKUPS_DIR.iterdir():
+        if not p.is_dir():
+            continue
+        if p.name.startswith("backup_") or p.name.startswith("pre_rollback_"):
+            result.append(p)
+    return result
+
+
+def inspect_backup(backup_dir: Path) -> dict:
+    """Read a backup snapshot's manifest (legacy backups without manifest still work)."""
+    backup_dir = Path(backup_dir)
+    if not backup_dir.is_dir():
+        raise FileNotFoundError(f"找不到备份目录：{backup_dir}")
+
+    manifest = {}
+    manifest_file = backup_dir / "manifest.json"
+    if manifest_file.is_file():
+        try:
+            loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, ValueError):
+            manifest = {}
+
+    if manifest:
+        updated = [str(x) for x in (manifest.get("updated_files") or [])]
+        created = [str(x) for x in (manifest.get("created_files") or [])]
+        kind = str(manifest.get("kind") or "update")
+        created_at = str(manifest.get("created_at") or "")
+        from_version = str(manifest.get("from_version") or "")
+        to_version = str(manifest.get("to_version") or "")
+        source_zip = str(manifest.get("source_zip") or "")
+    else:
+        # Legacy backup produced by older versions: every file is an overwritten file.
+        updated = []
+        for f in sorted(backup_dir.rglob("*")):
+            if f.is_file():
+                rel = f.relative_to(backup_dir).as_posix()
+                if rel == "manifest.json":
+                    continue
+                updated.append(rel)
+        created = []
+        kind = "legacy"
+        try:
+            mtime = datetime.fromtimestamp(backup_dir.stat().st_mtime)
+            created_at = mtime.isoformat(timespec="seconds")
+        except OSError:
+            created_at = ""
+        from_version = ""
+        to_version = ""
+        source_zip = ""
+
+    if not created_at:
+        try:
+            created_at = datetime.fromtimestamp(backup_dir.stat().st_mtime).isoformat(timespec="seconds")
+        except OSError:
+            created_at = ""
+
+    return {
+        "name": backup_dir.name,
+        "path": str(backup_dir),
+        "kind": kind,
+        "created_at": created_at,
+        "from_version": from_version,
+        "to_version": to_version,
+        "source_zip": source_zip,
+        "updated_files": updated,
+        "created_files": created,
+        "updated_count": len(updated),
+        "created_count": len(created),
+        "has_manifest": bool(manifest),
+    }
+
+
+def list_backups() -> List[dict]:
+    """List local backup snapshots, newest first."""
+    entries = []
+    for backup_dir in _backup_dirs():
+        try:
+            entries.append(inspect_backup(backup_dir))
+        except Exception:
+            continue
+    entries.sort(key=lambda e: (e.get("created_at") or "", e.get("name") or ""), reverse=True)
+    return entries
+
+
+def _safe_relative_path(rel: str) -> Optional[Path]:
+    rel_path = Path(str(rel).replace("\\", "/"))
+    if not rel_path.parts or rel_path.is_absolute():
+        return None
+    if ".." in rel_path.parts:
+        return None
+    if rel_path.parts[0] in PROTECTED_TOP_DIRS:
+        return None
+    if rel_path.suffix.lower() in PROTECTED_EXTS:
+        return None
+    return rel_path
+
+
+def _prune_empty_dirs(start: Path):
+    root = APP_DIR.resolve()
+    current = start
+    try:
+        current = current.resolve()
+    except OSError:
+        return
+    while current != root and root in current.parents:
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        current = current.parent
+
+
+def _backup_target_path(pre_dir: Path, rel_path: Path, app_root: Path) -> Optional[Path]:
+    dest = (APP_DIR / rel_path).resolve()
+    try:
+        dest.relative_to(app_root)
+    except ValueError:
+        return None
+    return dest
+
+
+def rollback_from_backup(backup_dir: Path, log_cb=None) -> dict:
+    """Restore a local backup snapshot.
+
+    The current files are first snapshotted into ``backups/pre_rollback_*`` so the
+    rollback itself can be undone from the UI / independent rollback tool.
+    """
+    def log(msg: str):
+        if log_cb:
+            log_cb(msg)
+
+    backup_dir = Path(backup_dir)
+    info = inspect_backup(backup_dir)
+    app_root = APP_DIR.resolve()
+    current_version = _read_version_file()
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    pre_dir = BACKUPS_DIR / f"pre_rollback_{timestamp}"
+    suffix = 1
+    while pre_dir.exists():
+        suffix += 1
+        pre_dir = BACKUPS_DIR / f"pre_rollback_{timestamp}_{suffix}"
+    pre_dir.mkdir(parents=True, exist_ok=True)
+
+    req_before = (APP_DIR / "requirements.txt").read_bytes() if (APP_DIR / "requirements.txt").exists() else b""
+    pre_updated: List[str] = []
+    pre_created: List[str] = []
+    restored = 0
+    deleted = 0
+    errors: List[str] = []
+
+    label = f"备份 {backup_dir.name}"
+    if info.get("to_version"):
+        label += f"（回退至 v{info['to_version']}）"
+    log(f"开始回退：{label}")
+
+    # 1) Restore files that existed before the update / rollback.
+    for rel in info.get("updated_files") or []:
+        rel_path = _safe_relative_path(rel)
+        if rel_path is None:
+            errors.append(f"跳过不安全的路径：{rel}")
+            continue
+        src = backup_dir / rel_path
+        if not src.is_file():
+            log(f"备份中缺少文件，跳过：{rel}")
+            continue
+        dest = _backup_target_path(pre_dir, rel_path, app_root)
+        if dest is None:
+            errors.append(f"跳过越界路径：{rel}")
+            continue
+        try:
+            if dest.exists():
+                snap = pre_dir / rel_path
+                snap.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, snap)
+                pre_updated.append(rel_path.as_posix())
+            else:
+                pre_created.append(rel_path.as_posix())
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            restored += 1
+        except OSError as e:
+            errors.append(f"还原失败 {rel}：{e}")
+
+    # 2) Remove files that were newly created by the reverted update.
+    for rel in info.get("created_files") or []:
+        rel_path = _safe_relative_path(rel)
+        if rel_path is None:
+            continue
+        dest = _backup_target_path(pre_dir, rel_path, app_root)
+        if dest is None:
+            continue
+        try:
+            if dest.exists() and dest.is_file():
+                snap = pre_dir / rel_path
+                snap.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, snap)
+                pre_updated.append(rel_path.as_posix())
+                dest.unlink()
+                deleted += 1
+                _prune_empty_dirs(dest.parent)
+        except OSError as e:
+            errors.append(f"删除新增文件失败 {rel}：{e}")
+
+    log(f"已还原 {restored} 个文件，移除 {deleted} 个更新时新增的文件。")
+    for msg in errors[:12]:
+        log(f"提示：{msg}")
+
+    # 3) Snapshot current state so the rollback can be undone.
+    _write_manifest(
+        pre_dir,
+        {
+            "kind": "pre_rollback",
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "from_version": current_version,
+            "to_version": _read_version_file(),
+            "source_zip": "",
+            "rolled_back_backup": backup_dir.name,
+            "updated_files": pre_updated,
+            "created_files": pre_created,
+            "skipped_files": [],
+        },
+    )
+    log(f"回退前的当前版本已备份至：{pre_dir}（可再次回退恢复）")
+
+    # 4) Sync dependencies when requirements.txt was restored to an older version.
+    req_after = (APP_DIR / "requirements.txt").read_bytes() if (APP_DIR / "requirements.txt").exists() else b""
+    if req_after != req_before and req_after:
+        log("检测到 requirements.txt 已恢复为旧版本，正在同步依赖…")
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", str(APP_DIR / "requirements.txt")],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            log("依赖同步完成。")
+        except Exception as e:
+            log(f"依赖自动安装提示：{e}（可重新运行 run.bat 或手动安装）")
+
+    to_version = _read_version_file()
+    log(f"回退完成，当前版本：{('v' + to_version) if to_version else '未知'}")
+
+    return {
+        "backup_name": backup_dir.name,
+        "restored_count": restored,
+        "deleted_count": deleted,
+        "from_version": current_version,
+        "to_version": to_version,
+        "pre_rollback_backup": str(pre_dir),
+        "errors": errors,
+    }
+
+
+def apply_rollback_zip(zip_path: Path, log_cb=None):
+    """Install an offline older-version zip as a rollback.
+
+    Current files are backed up automatically (``backups/backup_*``), so the
+    operation can itself be reverted from the backup list.
+    """
+    def log(msg: str):
+        if log_cb:
+            log_cb(msg)
+
+    log("正在使用离线回退包：当前版本会先自动备份，可随时再次回退恢复。")
+    summary, req_changed = apply_update_zip(Path(zip_path), log_cb=log_cb)
+    summary = dict(summary)
+    summary["method"] = "offline_zip"
+    return summary, req_changed
 
 
 def restart_app(before_exit=None):

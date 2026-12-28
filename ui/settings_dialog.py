@@ -4,41 +4,62 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QProgressDialog,
     QPushButton,
     QSpinBox,
-    QVBoxLayout,
 )
 
 import config as _cfg
 from cache_utils import cleanup_cache, format_size, get_cache_stats
 from migrate_utils import is_subpath, migrate_directory
 from ui.appearance_dialog import AppearanceDialog
+from ui.dialogs import ask, error, info, success, warn
+from ui.glass import GlassDialog
 
 
-class SettingsDialog(QDialog):
-    def __init__(self, config, registry, db=None, parent=None, appearance_preview=None):
-        super().__init__(parent)
+class SettingsDialog(GlassDialog):
+    def __init__(self, config, registry, db=None, parent=None, appearance_preview=None, busy_check=None):
+        super().__init__(parent, title="设置", resizable=False)
         self.config = config
         self.registry = registry
         self.db = db
         self.appearance_preview = appearance_preview
-        self.setWindowTitle("设置")
-        self.setMinimumWidth(580)
+        self._busy_check = busy_check
+        self.setMinimumWidth(640)
         self._build_ui()
 
+    def _is_busy(self) -> bool:
+        if self._busy_check is None:
+            return False
+        try:
+            return bool(self._busy_check())
+        except Exception:
+            return False
+
+    def _warn_if_busy(self) -> bool:
+        if not self._is_busy():
+            return False
+        warn(
+            self,
+            "有任务正在运行",
+            "当前有下载、同步、标签更新或预览任务正在运行，请先等待任务完成或停止任务后再迁移目录。",
+        )
+        return True
+
     def _build_ui(self):
-        layout = QVBoxLayout(self)
+        layout = self.body_layout
+        layout.setContentsMargins(24, 6, 24, 22)
+        layout.setSpacing(14)
         form = QFormLayout()
         form.setSpacing(10)
+        form.setHorizontalSpacing(14)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         appearance = QPushButton("外观与背景…")
         appearance.clicked.connect(self._open_appearance)
@@ -124,7 +145,7 @@ class SettingsDialog(QDialog):
 
         cache_row = QHBoxLayout()
         self.cache_info_lbl = QLabel("")
-        self.cache_info_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.cache_info_lbl.setProperty("role", "muted")
         self._refresh_cache_info()
         clear_btn = QPushButton("一键清理缓存")
         clear_btn.clicked.connect(self._clear_cache_now)
@@ -153,16 +174,16 @@ class SettingsDialog(QDialog):
         self.cache_info_lbl.setText(f"{cnt} 个缓存文件（{format_size(total_b)}）")
 
     def _clear_cache_now(self):
-        if QMessageBox.question(
+        if not ask(
             self,
             "一键清理缓存",
             "确定清理全部缩略图、头像和在线预览缓存吗？\n（不会删除下载目录里已下载的原图和标签库。）",
-            QMessageBox.Yes | QMessageBox.No,
-        ) != QMessageBox.Yes:
+            ok_text="清理",
+        ):
             return
         deleted, freed = cleanup_cache(max_age_days=0)
         self._refresh_cache_info()
-        QMessageBox.information(
+        success(
             self, "清理完成", f"已清理 {deleted} 个缓存文件，释放 {format_size(freed)} 空间。"
         )
 
@@ -181,6 +202,8 @@ class SettingsDialog(QDialog):
             self.cache_dir_edit.setText(folder)
 
     def _migrate_download_dir(self):
+        if self._warn_if_busy():
+            return
         old_dir = (self.config.get("download_dir") or "").strip()
         target_dir = QFileDialog.getExistingDirectory(
             self, "选择新的下载目录（将迁移现有全部原图）", old_dir
@@ -190,19 +213,18 @@ class SettingsDialog(QDialog):
         old_p = Path(old_dir).resolve() if old_dir else None
         new_p = Path(target_dir).resolve()
         if old_p and old_p == new_p:
-            QMessageBox.information(self, "提示", "新目录与当前下载目录相同，无需迁移。")
+            info(self, "提示", "新目录与当前下载目录相同，无需迁移。")
             return
         if old_p and is_subpath(new_p, old_p):
-            QMessageBox.warning(self, "无法迁移", "目标目录不能是当前下载目录的子文件夹。")
+            warn(self, "无法迁移", "目标目录不能是当前下载目录的子文件夹。")
             return
 
-        ans = QMessageBox.question(
+        if not ask(
             self,
             "确认迁移下载目录",
             f"确定将下载目录内的全部文件迁移到：\n{new_p}\n\n并自动更新本地图库中的文件路径吗？",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if ans != QMessageBox.Yes:
+            ok_text="开始迁移",
+        ):
             return
 
         dlg = QProgressDialog("正在准备迁移下载目录…", "", 0, 100, self)
@@ -226,7 +248,7 @@ class SettingsDialog(QDialog):
             self.config.set("download_dir", str(new_p), auto_save=True)
             self.dir_edit.setText(str(new_p))
             dlg.close()
-            QMessageBox.information(
+            success(
                 self,
                 "迁移完成",
                 f"已迁移 {moved_files} 个文件（{format_size(moved_bytes)}），"
@@ -234,9 +256,11 @@ class SettingsDialog(QDialog):
             )
         except Exception as e:
             dlg.close()
-            QMessageBox.critical(self, "迁移失败", str(e))
+            error(self, "迁移失败", str(e))
 
     def _migrate_cache_dir(self):
+        if self._warn_if_busy():
+            return
         old_base = Path(self.config.get("cache_dir") or _cfg.DEFAULT_CACHE_DIR).resolve()
         target_dir = QFileDialog.getExistingDirectory(
             self, "选择新的缓存目录（将迁移全部缩略图与预览缓存）", str(old_base)
@@ -245,16 +269,15 @@ class SettingsDialog(QDialog):
             return
         new_base = Path(target_dir).resolve()
         if old_base == new_base:
-            QMessageBox.information(self, "提示", "新目录与当前缓存目录相同，无需迁移。")
+            info(self, "提示", "新目录与当前缓存目录相同，无需迁移。")
             return
 
-        ans = QMessageBox.question(
+        if not ask(
             self,
             "确认迁移缓存目录",
             f"确定将全部缩略图、头像及在线预览缓存迁移到：\n{new_base}\n吗？",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if ans != QMessageBox.Yes:
+            ok_text="开始迁移",
+        ):
             return
 
         dlg = QProgressDialog("正在准备迁移缓存…", "", 0, 100, self)
@@ -283,21 +306,29 @@ class SettingsDialog(QDialog):
             self.cache_dir_edit.setText(str(new_base))
             self._refresh_cache_info()
             dlg.close()
-            QMessageBox.information(
+            success(
                 self,
                 "缓存迁移完成",
                 f"已迁移 {total_moved} 个缓存文件（{format_size(total_bytes)}）。",
             )
         except Exception as e:
             dlg.close()
-            QMessageBox.critical(self, "缓存迁移失败", str(e))
+            error(self, "缓存迁移失败", str(e))
 
     def _save(self):
         dl_dir = self.dir_edit.text().strip()
+        cache_dir = self.cache_dir_edit.text().strip()
+        old_dl_dir = (self.config.get("download_dir") or "").strip()
+        old_cache_dir = (self.config.get("cache_dir") or _cfg.DEFAULT_CACHE_DIR or "").strip()
+        dir_changed = bool(
+            (dl_dir and dl_dir != old_dl_dir)
+            or (cache_dir and cache_dir != old_cache_dir)
+        )
+        if dir_changed and self._warn_if_busy():
+            return
         if dl_dir:
             Path(dl_dir).mkdir(parents=True, exist_ok=True)
             self.config.set("download_dir", dl_dir, auto_save=False)
-        cache_dir = self.cache_dir_edit.text().strip()
         if cache_dir:
             _cfg.set_cache_base_dir(cache_dir)
             self.config.set("cache_dir", cache_dir, auto_save=False)

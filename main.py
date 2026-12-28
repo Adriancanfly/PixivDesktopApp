@@ -4,13 +4,13 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 
 from ui.main_window import MainWindow
-from ui.styles import DARK_QSS
+from ui.styles import apply_glass_style
 
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("PixivDesktopApp")
-    app.setStyleSheet(DARK_QSS)
+    apply_glass_style(True, force=True)
     font = QFont()
     if sys.platform.startswith("win"):
         font.setFamily("Microsoft YaHei UI")

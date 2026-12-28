@@ -7,17 +7,18 @@ from typing import List
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from ui import theme
+from ui.dialogs import error, info, success
+from ui.glass import GlassDialog
 from workers import BookmarkToggleWorker, FollowArtistWorker, UpdateTagsWorker
 
 ORIENT_LABEL = {
@@ -28,14 +29,15 @@ ORIENT_LABEL = {
 }
 
 
-class ImageViewerDialog(QDialog):
+class ImageViewerDialog(GlassDialog):
     tags_updated = Signal(int)
     bookmark_changed = Signal(int, bool)
     artist_requested = Signal(int, str)
     tag_clicked = Signal(str)
 
     def __init__(self, illust_detail: dict, client, db, parent=None):
-        super().__init__(parent)
+        title = f"#{illust_detail['illust_id']} - {illust_detail.get('title', '')}"
+        super().__init__(parent, title=title, resizable=True)
         self.detail = illust_detail
         self.client = client
         self.db = db
@@ -52,10 +54,7 @@ class ImageViewerDialog(QDialog):
         self._current_pixmap = None
         self._active_workers: List = []
 
-        self.setWindowTitle(
-            f"#{self.illust_id} - {illust_detail.get('title', '')}"
-        )
-        self.resize(1120, 760)
+        self.resize(1120, 780)
         self._build_ui()
         self._render_page()
 
@@ -77,17 +76,41 @@ class ImageViewerDialog(QDialog):
         except RuntimeError:
             pass
 
+    def _cleanup_workers(self, timeout_ms: int = 1500):
+        """Stop and wait for background workers so closing never destroys a running QThread."""
+        workers = list(self._active_workers)
+        for w in workers:
+            try:
+                if hasattr(w, "stop"):
+                    w.stop()
+            except RuntimeError:
+                pass
+        for w in workers:
+            try:
+                if w.isRunning():
+                    w.wait(timeout_ms)
+            except RuntimeError:
+                pass
+
+    def done(self, result: int):
+        self._cleanup_workers()
+        super().done(result)
+
     def _build_ui(self):
-        root = QHBoxLayout(self)
+        self.body_layout.setContentsMargins(16, 4, 16, 16)
+        self.body_layout.setSpacing(12)
+        root = QHBoxLayout()
         root.setSpacing(12)
+        self.body_layout.addLayout(root, 1)
 
         left = QVBoxLayout()
+        left.setSpacing(10)
         self.img_scroll = QScrollArea()
         self.img_scroll.setWidgetResizable(True)
         self.img_scroll.setAlignment(Qt.AlignCenter)
         self.img_label = QLabel("加载中…")
+        self.img_label.setObjectName("imageLabel")
         self.img_label.setAlignment(Qt.AlignCenter)
-        self.img_label.setStyleSheet("background-color: #0d1015;")
         self.img_scroll.setWidget(self.img_label)
         left.addWidget(self.img_scroll, 1)
 
@@ -111,26 +134,23 @@ class ImageViewerDialog(QDialog):
         root.addLayout(left, 3)
 
         side = QFrame()
-        side.setFixedWidth(300)
-        side.setStyleSheet("QFrame { background-color: #10141a; border-radius: 8px; }")
+        side.setObjectName("sidePanel")
+        side.setFixedWidth(310)
         side_layout = QVBoxLayout(side)
-        side_layout.setContentsMargins(14, 14, 14, 14)
+        side_layout.setContentsMargins(16, 16, 16, 16)
         side_layout.setSpacing(10)
 
         title = QLabel(self.detail.get("title", "无标题"))
         title.setWordWrap(True)
-        title.setStyleSheet("font-size: 16px; font-weight: 700; color: #ffffff;")
+        title.setProperty("role", "title")
         side_layout.addWidget(title)
 
         artist_name = self.detail.get("artist_name", "")
         self.artist_btn = QPushButton(f"画师：{artist_name} ({self.artist_id})  ↗")
         self.artist_btn.setCursor(Qt.PointingHandCursor)
         self.artist_btn.setToolTip("点击跳转到该画师主页")
-        self.artist_btn.setStyleSheet(
-            "QPushButton { text-align: left; background-color: #18202c; color: #7dd3fc; "
-            "border: 1px solid #263547; border-radius: 6px; padding: 6px 8px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #1f334a; color: #ffffff; }"
-        )
+        self.artist_btn.setProperty("variant", "blue")
+        self.artist_btn.setProperty("align", "left")
         self.artist_btn.clicked.connect(self._go_to_artist)
         side_layout.addWidget(self.artist_btn)
 
@@ -143,23 +163,25 @@ class ImageViewerDialog(QDialog):
             f"发布日期：{(self.detail.get('create_date') or '')[:10]}\n"
             f"标签更新：{(self.detail.get('tags_updated_at') or '')[:19].replace('T', ' ')}"
         )
-        meta.setStyleSheet("color: #b7c2d3; line-height: 1.5;")
+        meta.setProperty("role", "meta")
         meta.setWordWrap(True)
         side_layout.addWidget(meta)
 
         # Heart Bookmark & Follow Artist
         self.bookmark_btn = QPushButton()
+        self.bookmark_btn.setProperty("variant", "pink")
         self._refresh_bookmark_btn()
         self.bookmark_btn.clicked.connect(self._toggle_bookmark)
         side_layout.addWidget(self.bookmark_btn)
 
         self.follow_btn = QPushButton()
+        self.follow_btn.setProperty("variant", "blue")
         self._refresh_follow_btn()
         self.follow_btn.clicked.connect(self._toggle_follow)
         side_layout.addWidget(self.follow_btn)
 
         tag_title = QLabel("Pixiv 标签（点击搜索）：")
-        tag_title.setStyleSheet("font-weight: 600; color: #4db8ff; margin-top: 6px;")
+        tag_title.setProperty("role", "accent")
         side_layout.addWidget(tag_title)
 
         tag_scroll = QScrollArea()
@@ -192,30 +214,20 @@ class ImageViewerDialog(QDialog):
     def _refresh_bookmark_btn(self):
         if self.is_bookmarked:
             self.bookmark_btn.setText("♥ 已收藏（点击取消）")
-            self.bookmark_btn.setStyleSheet(
-                "QPushButton { background-color: #6b1d36; color: #fda4af; border: 1px solid #f43f5e; font-weight: 600; padding: 7px; }"
-            )
         else:
             self.bookmark_btn.setText("♡ 收藏（小红心）")
-            self.bookmark_btn.setStyleSheet(
-                "QPushButton { background-color: #202733; color: #f472b6; border: 1px solid #3c2939; font-weight: 600; padding: 7px; }"
-            )
+        theme.set_prop(self.bookmark_btn, "active", bool(self.is_bookmarked))
 
     def _refresh_follow_btn(self):
         if self.is_followed:
             self.follow_btn.setText("✓ 已关注画师（点击取消）")
-            self.follow_btn.setStyleSheet(
-                "QPushButton { background-color: #0d2b45; color: #7dd3fc; border: 1px solid #0096fa; font-weight: 600; padding: 7px; }"
-            )
         else:
             self.follow_btn.setText("+ 关注画师")
-            self.follow_btn.setStyleSheet(
-                "QPushButton { background-color: #202733; color: #e6ecf5; border: 1px solid #303b4c; font-weight: 600; padding: 7px; }"
-            )
+        theme.set_prop(self.follow_btn, "active", bool(self.is_followed))
 
     def _toggle_bookmark(self):
         if not self.client.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先登录 Pixiv 账号后再收藏作品。")
+            info(self, "需要登录", "请先登录 Pixiv 账号后再收藏作品。")
             return
         self.bookmark_btn.setEnabled(False)
         target = not self.is_bookmarked
@@ -234,11 +246,11 @@ class ImageViewerDialog(QDialog):
 
     def _on_bookmark_failed(self, err: str):
         self.bookmark_btn.setEnabled(True)
-        QMessageBox.critical(self, "收藏操作失败", err)
+        error(self, "收藏操作失败", err)
 
     def _toggle_follow(self):
         if not self.client.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先登录 Pixiv 账号后再关注画师。")
+            info(self, "需要登录", "请先登录 Pixiv 账号后再关注画师。")
             return
         self.follow_btn.setEnabled(False)
         target = not self.is_followed
@@ -255,7 +267,7 @@ class ImageViewerDialog(QDialog):
 
     def _on_follow_failed(self, err: str):
         self.follow_btn.setEnabled(True)
-        QMessageBox.critical(self, "关注操作失败", err)
+        error(self, "关注操作失败", err)
 
     def _populate_tags(self):
         while self.tag_box.count():
@@ -272,11 +284,7 @@ class ImageViewerDialog(QDialog):
                 btn = QPushButton(f"#{display}")
                 btn.setCursor(Qt.PointingHandCursor)
                 btn.setToolTip(f"点击搜索标签：{tname}")
-                btn.setStyleSheet(
-                    "QPushButton { text-align: left; background-color: #1c2430; color: #d5e2f2; "
-                    "border: 1px solid #283242; border-radius: 6px; padding: 5px 8px; font-size: 12px; }"
-                    "QPushButton:hover { background-color: #1f334a; color: #7dd3fc; border-color: #0096fa; }"
-                )
+                btn.setProperty("variant", "tag")
                 btn.clicked.connect(lambda _c=False, tn=tname: self._on_tag_clicked(tn))
                 self.tag_box.addWidget(btn)
         self.tag_box.addStretch()
@@ -389,7 +397,7 @@ class ImageViewerDialog(QDialog):
 
     def _update_this_tags(self):
         if not self.client.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先登录 Pixiv 账号后再更新标签。")
+            info(self, "需要登录", "请先登录 Pixiv 账号后再更新标签。")
             return
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("正在更新…")
@@ -407,7 +415,7 @@ class ImageViewerDialog(QDialog):
             self.detail = fresh
             self._populate_tags()
         self.tags_updated.emit(self.illust_id)
-        QMessageBox.information(
+        success(
             self,
             "标签更新完成",
             f"本次新增标签：{summary.get('added_tags', 0)} 个",
@@ -416,7 +424,7 @@ class ImageViewerDialog(QDialog):
     def _on_tags_failed(self, err: str):
         self.refresh_btn.setEnabled(True)
         self.refresh_btn.setText("更新此作品标签")
-        QMessageBox.critical(self, "更新失败", err)
+        error(self, "更新失败", err)
 
     def _go_to_artist(self):
         self.artist_requested.emit(self.artist_id, self.detail.get("artist_name", ""))

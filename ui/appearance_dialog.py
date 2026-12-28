@@ -4,11 +4,14 @@ from PIL import Image
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
-    QColorDialog, QCheckBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
-    QLabel, QMessageBox, QPushButton, QSlider, QVBoxLayout, QWidget,
+    QColorDialog, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QLabel, QPushButton, QSlider, QVBoxLayout, QWidget,
 )
 
+from ui import theme
 from ui.background import BackgroundRenderer, background_path, store_background
+from ui.dialogs import warn
+from ui.glass import GlassDialog
 
 
 APPEARANCE_DEFAULTS = {
@@ -37,15 +40,19 @@ class BackgroundPreview(QWidget):
         self.renderer.paint(painter, self.rect())
         panel = QRectF(14, 14, min(130, self.width() / 3), self.height() - 28)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(32, 34, 42, 150 if self.glass else 255))
-        painter.drawRoundedRect(panel, 12, 12)
-        painter.setPen(QColor("#f0eff3"))
+        fill = QColor(*theme.surface_rgb(0.45))
+        fill.setAlpha(150 if self.glass else 255)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(panel, 14, 14)
+        painter.setPen(QColor(255, 255, 255, 40))
+        painter.drawRoundedRect(panel.adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
+        painter.setPen(QColor(theme.TEXT))
         painter.drawText(panel, Qt.AlignCenter, "侧栏")
 
 
-class AppearanceDialog(QDialog):
+class AppearanceDialog(GlassDialog):
     def __init__(self, config, preview_callback=None, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, title="外观与背景", resizable=False)
         self.config = config
         self.preview_callback = preview_callback
         self.original = appearance_options(config)
@@ -54,8 +61,7 @@ class AppearanceDialog(QDialog):
         if self.renderer is None:
             self.renderer = BackgroundRenderer()
         self.renderer.configure(self.options)
-        self.setWindowTitle("外观与背景")
-        self.setMinimumWidth(540)
+        self.setMinimumWidth(560)
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.setInterval(150)
@@ -63,14 +69,14 @@ class AppearanceDialog(QDialog):
         self._build_ui()
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(12)
+        layout = self.body_layout
+        layout.setContentsMargins(24, 6, 24, 22)
+        layout.setSpacing(14)
         self.preview = BackgroundPreview(self.renderer)
         self.preview.glass = bool(self.options["background_glass"])
         layout.addWidget(self.preview)
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(12)
 
         self.color_button = QPushButton()
         self.color_button.setToolTip("为保持文字清晰，过亮的背景会自动适当压暗。")
@@ -160,7 +166,7 @@ class AppearanceDialog(QDialog):
                     raise ValueError("请选择 JPEG、PNG、WebP 或 BMP 图片。")
                 image.verify()
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
-            QMessageBox.warning(self, "无法使用图片", str(error))
+            warn(self, "无法使用图片", str(error))
             return
         self.options["background_image"] = str(Path(filename).resolve())
         self._update_image_label()
@@ -224,7 +230,7 @@ class AppearanceDialog(QDialog):
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
             for key, value in self.original.items():
                 self.config.set(key, value, auto_save=False)
-            QMessageBox.warning(self, "保存失败", str(error))
+            warn(self, "保存失败", str(error))
             return
         if self.preview_callback:
             self.preview_callback(saved)

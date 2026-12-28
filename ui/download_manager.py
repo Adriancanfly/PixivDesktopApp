@@ -3,9 +3,9 @@ from typing import Optional
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui.dialogs import ask, error, info
 from workers import (
     AutoDownloadBookmarksWorker,
     AutoDownloadFollowingWorker,
@@ -31,24 +32,55 @@ class DownloadManagerWidget(QWidget):
         self.db = db
         self.config = config
         self._worker = None
+        self._loading_options = False
         self._build_ui()
+        self.priv_cb.toggled.connect(self._on_option_widget_changed)
+        self.r18_cb.toggled.connect(self._on_option_widget_changed)
+        self.max_pages_spin.valueChanged.connect(self._on_option_widget_changed)
+
+    def _on_option_widget_changed(self, *_args):
+        if self._loading_options:
+            return
+        self._persist_options()
+
+    def _persist_options(self):
+        """Keep the download options as the single source of truth in config."""
+        self.config.set("include_private_following", self.priv_cb.isChecked(), auto_save=False)
+        self.config.set("include_r18", self.r18_cb.isChecked(), auto_save=False)
+        self.config.set("max_pages_per_artist", int(self.max_pages_spin.value()), auto_save=True)
+
+    def reload_options_from_config(self):
+        """Refresh the visible controls after settings were changed elsewhere."""
+        self._loading_options = True
+        try:
+            self.priv_cb.setChecked(bool(self.config.get("include_private_following", True)))
+            self.r18_cb.setChecked(bool(self.config.get("include_r18", True)))
+            self.max_pages_spin.setValue(int(self.config.get("max_pages_per_artist", 0) or 0))
+        finally:
+            self._loading_options = False
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
+        root.setContentsMargins(6, 6, 6, 4)
         root.setSpacing(12)
 
+        intro = QFrame()
+        intro.setObjectName("panel")
+        intro_layout = QVBoxLayout(intro)
+        intro_layout.setContentsMargins(18, 14, 18, 14)
+        intro_layout.setSpacing(8)
+
         title = QLabel("自动下载关注画师与我的收藏")
-        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #ffffff;")
-        root.addWidget(title)
+        title.setProperty("role", "title")
+        intro_layout.addWidget(title)
 
         desc = QLabel(
             "支持一键自动下载你在 Pixiv 关注的全部画师作品，或一键自动下载你的全部线上收藏（小红心）。"
             "下载时会同步写入 Pixiv 标签并自动跳过已下载文件，支持增量同步。"
         )
         desc.setWordWrap(True)
-        desc.setStyleSheet("color: #9aa7b8;")
-        root.addWidget(desc)
+        desc.setProperty("role", "body")
+        intro_layout.addWidget(desc)
 
         opts = QHBoxLayout()
         opts.setSpacing(16)
@@ -67,21 +99,18 @@ class DownloadManagerWidget(QWidget):
         self.max_pages_spin.setSpecialValueText("0（全部下载）")
         opts.addWidget(self.max_pages_spin)
         opts.addStretch()
-        root.addLayout(opts)
+        intro_layout.addLayout(opts)
+        root.addWidget(intro)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         self.start_btn = QPushButton("开始自动下载全部关注画师")
         self.start_btn.setObjectName("primaryBtn")
         self.start_btn.clicked.connect(self.start_sync)
         btn_row.addWidget(self.start_btn)
 
         self.start_bm_btn = QPushButton("♥ 开始自动下载我的收藏")
-        self.start_bm_btn.setStyleSheet(
-            "QPushButton { background-color: #6b1d36; color: #fda4af; border: 1px solid #f43f5e; "
-            "font-weight: 600; padding: 6px 14px; border-radius: 6px; }"
-            "QPushButton:hover { background-color: #882344; }"
-            "QPushButton:disabled { background-color: #2c1e24; color: #6b5b62; border-color: #3f2b33; }"
-        )
+        self.start_bm_btn.setProperty("variant", "pink")
         self.start_bm_btn.clicked.connect(self.start_bookmarks_sync)
         btn_row.addWidget(self.start_bm_btn)
 
@@ -124,9 +153,10 @@ class DownloadManagerWidget(QWidget):
     def start_sync(self):
         provider = self.registry.get("pixiv")
         if not provider or not provider.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先点击左下角「登录 Pixiv」账号。")
+            info(self, "需要登录", "请先点击左下角「登录 Pixiv」账号。")
             return
 
+        self._persist_options()
         self._save_pending_task(
             "following",
             include_private=self.priv_cb.isChecked(),
@@ -155,9 +185,10 @@ class DownloadManagerWidget(QWidget):
     def start_bookmarks_sync(self):
         provider = self.registry.get("pixiv")
         if not provider or not provider.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先点击左下角「登录 Pixiv」账号。")
+            info(self, "需要登录", "请先点击左下角「登录 Pixiv」账号。")
             return
 
+        self._persist_options()
         self._save_pending_task(
             "bookmarks",
             include_private=self.priv_cb.isChecked(),
@@ -185,19 +216,19 @@ class DownloadManagerWidget(QWidget):
     def start_repair_placeholders(self):
         provider = self.registry.get("pixiv")
         if not provider or not provider.is_logged_in:
-            QMessageBox.information(self, "需要登录", "请先点击左下角「登录 Pixiv」账号。")
+            info(self, "需要登录", "请先点击左下角「登录 Pixiv」账号。")
             return
         if self.is_running():
             return
 
         suspects = self.db.get_suspect_placeholder_illusts()
         if not suspects:
-            QMessageBox.information(
+            info(
                 self, "检查完成", "本地图库未发现疑似占位图或异常记录！"
             )
             return
 
-        ans = QMessageBox.question(
+        if not ask(
             self,
             "检测并修复占位图",
             f"在本地检测到 {len(suspects)} 件疑似占位图 / 异常作品。\n"
@@ -206,9 +237,8 @@ class DownloadManagerWidget(QWidget):
             "• 确认已删除/私密/受限 → 删除本地占位图文件与记录\n"
             "• 网络错误 → 保留原文件，绝不误删\n\n"
             "是否立即开始？",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if ans != QMessageBox.Yes:
+            ok_text="开始修复",
+        ):
             return
 
         self._set_running_ui(True)
@@ -273,7 +303,7 @@ class DownloadManagerWidget(QWidget):
         self._set_running_ui(False)
         self.progress_bar.setFormat("任务出错")
         self._append_log(f"错误：{err}")
-        QMessageBox.critical(self, "同步失败", err)
+        error(self, "同步失败", err)
 
     def is_running(self) -> bool:
         return bool(self._worker is not None and self._worker.isRunning())

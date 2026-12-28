@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -230,28 +231,41 @@ class PixivClient:
         self.user_account: str = ""
         self.refresh_token: str = ""
         self._session = requests.Session()
+        self._session_lock = threading.RLock()
+        self._auth_lock = threading.RLock()
+        self._token_update_cb = None
         self._configure_proxy(self.proxy)
 
+    def set_token_update_callback(self, callback):
+        """Register a callback invoked whenever Pixiv rotates the refresh_token."""
+        self._token_update_cb = callback
+
     def _configure_proxy(self, proxy: str):
-        self.proxy = (proxy or "").strip()
-        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=0)
-        self._session.mount("https://", adapter)
-        self._session.mount("http://", adapter)
-        if self.proxy:
-            self._session.proxies = {"http": self.proxy, "https": self.proxy}
-        else:
-            self._session.proxies = {}
+        with self._session_lock:
+            self.proxy = (proxy or "").strip()
+            adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=0)
+            self._session.mount("https://", adapter)
+            self._session.mount("http://", adapter)
+            if self.proxy:
+                self._session.proxies = {"http": self.proxy, "https": self.proxy}
+            else:
+                self._session.proxies = {}
+
+    def _get_session(self) -> requests.Session:
+        with self._session_lock:
+            return self._session
 
     def set_proxy(self, proxy: str):
         self._configure_proxy(proxy)
-        if self.api is not None:
-            if self.proxy:
-                self.api.requests_kwargs = {
-                    "proxies": {"http": self.proxy, "https": self.proxy},
-                    "timeout": 20,
-                }
-            else:
-                self.api.requests_kwargs = {"timeout": 20}
+        with self._auth_lock:
+            if self.api is not None:
+                if self.proxy:
+                    self.api.requests_kwargs = {
+                        "proxies": {"http": self.proxy, "https": self.proxy},
+                        "timeout": 20,
+                    }
+                else:
+                    self.api.requests_kwargs = {"timeout": 20}
 
     def login_with_refresh_token(self, refresh_token: str) -> dict:
         token = (refresh_token or "").strip()
@@ -288,11 +302,24 @@ class PixivClient:
             raise RuntimeError("尚未登录 Pixiv，请先登录账号。")
 
     def _reauth_if_needed(self):
-        if self.refresh_token and self.api is not None:
+        with self._auth_lock:
+            if not (self.refresh_token and self.api is not None):
+                return
             try:
-                self.api.auth(refresh_token=self.refresh_token)
+                res = self.api.auth(refresh_token=self.refresh_token)
             except Exception:
-                pass
+                return
+            new_token = ""
+            if isinstance(res, dict):
+                new_token = (res.get("refresh_token") or "").strip()
+            if new_token and new_token != self.refresh_token:
+                self.refresh_token = new_token
+                cb = self._token_update_cb
+                if cb is not None:
+                    try:
+                        cb(new_token)
+                    except Exception:
+                        pass
 
     def get_all_following_artists(
         self, include_private: bool = True, delay: float = 0.35
@@ -438,8 +465,9 @@ class PixivClient:
             "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
         }
         url = f"https://www.pixiv.net/ajax/illust/{int(illust_id)}?lang=zh"
+        session = self._get_session()
         try:
-            resp = self._session.get(url, headers=headers, timeout=20)
+            resp = session.get(url, headers=headers, timeout=20)
             if resp.status_code in (404, 403):
                 return None, "unavailable"
             if resp.status_code != 200:
@@ -468,7 +496,7 @@ class PixivClient:
         else:
             pages_url = f"https://www.pixiv.net/ajax/illust/{int(illust_id)}/pages?lang=zh"
             try:
-                presp = self._session.get(pages_url, headers=headers, timeout=20)
+                presp = session.get(pages_url, headers=headers, timeout=20)
                 if presp.status_code == 200:
                     pdata = presp.json()
                     if not pdata.get("error"):
@@ -622,13 +650,22 @@ class PixivClient:
         parsed_next = self.api.parse_qs(next_url) if next_url else None
         return illusts, parsed_next
 
-    def _reset_session(self):
+    def _reset_session(self, failed_session: Optional[requests.Session] = None):
+        """Replace the shared HTTP session after a connection failure.
+
+        If another thread already replaced the failed session, keep the newer one so
+        parallel thumbnail/download workers do not repeatedly discard each other's pools.
+        """
+        with self._session_lock:
+            if failed_session is not None and self._session is not failed_session:
+                return
+            old = self._session
+            self._session = requests.Session()
+            self._configure_proxy(self.proxy)
         try:
-            self._session.close()
+            old.close()
         except Exception:
             pass
-        self._session = requests.Session()
-        self._configure_proxy(self.proxy)
 
     def download_image_bytes(self, url: str, timeout: int = 30, retries: int = 4, progress_cb=None) -> bytes:
         if is_placeholder_url(url):
@@ -639,9 +676,10 @@ class PixivClient:
         }
         last_err = None
         for attempt in range(1, retries + 1):
+            session = self._get_session()
             try:
                 # Use keep-alive pool for speed; only reset session when a drop actually happens
-                with self._session.get(url, headers=headers, timeout=timeout, stream=True) as resp:
+                with session.get(url, headers=headers, timeout=timeout, stream=True) as resp:
                     if resp.status_code in (429, 500, 502, 503, 504):
                         raise requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
                     resp.raise_for_status()
@@ -663,7 +701,7 @@ class PixivClient:
                     requests.HTTPError) as e:
                 last_err = e
                 if attempt < retries:
-                    self._reset_session()
+                    self._reset_session(session)
                     time.sleep(min(4.0, 0.8 * attempt))
                 else:
                     raise last_err
