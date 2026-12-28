@@ -255,6 +255,7 @@ class Database:
             else:
                 conn.executescript(_SCHEMA_SQL)
                 self._ensure_additive_columns(conn)
+            self._backfill_external_links(conn)
         finally:
             conn.execute("PRAGMA foreign_keys = ON;")
         conn.commit()
@@ -342,6 +343,11 @@ class Database:
             if self._table_exists(conn, f"{table}__legacy"):
                 conn.execute(f"DROP TABLE {table}__legacy")
 
+        conn.commit()
+
+    @staticmethod
+    def _backfill_external_links(conn: sqlite3.Connection):
+        """Idempotently derive external links from all existing artwork rows."""
         now = datetime.now().isoformat(timespec="seconds")
         conn.execute(
             "INSERT OR IGNORE INTO artist_links "
@@ -375,7 +381,6 @@ class Database:
                         f"https://www.pixiv.net/artworks/{external_id}", now,
                     ),
                 )
-        conn.commit()
 
     @staticmethod
     def calc_orientation(width: int, height: int) -> str:
@@ -687,7 +692,10 @@ class Database:
             "illusts": one("SELECT COUNT(*) FROM illusts WHERE {where}"),
             "images": one("SELECT COUNT(*) FROM images WHERE {where}"),
             "tags": one("SELECT COUNT(DISTINCT tag_id) FROM illust_tags WHERE {where}"),
-            "artists": one("SELECT COUNT(DISTINCT artist_id) FROM illusts WHERE {where}"),
+            "artists": one(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT source, artist_id "
+                "FROM illusts WHERE {where})"
+            ),
             "landscape": one("SELECT COUNT(*) FROM illusts WHERE {where} AND orientation='landscape'"),
             "portrait": one("SELECT COUNT(*) FROM illusts WHERE {where} AND orientation='portrait'"),
             "square": one("SELECT COUNT(*) FROM illusts WHERE {where} AND orientation='square'"),
@@ -730,10 +738,13 @@ class Database:
                            exclude_illust_id=None):
         params = [link_type, str(external_id)]
         clauses = ["wl.link_type=?", "wl.external_id=?"]
-        if exclude_source is not None:
+        if exclude_source is not None and exclude_illust_id is not None:
+            clauses.append("NOT (wl.source=? AND wl.illust_id=?)")
+            params.extend([self._norm_source(exclude_source), int(exclude_illust_id)])
+        elif exclude_source is not None:
             clauses.append("wl.source != ?")
             params.append(self._norm_source(exclude_source))
-        if exclude_illust_id is not None:
+        elif exclude_illust_id is not None:
             clauses.append("wl.illust_id != ?")
             params.append(int(exclude_illust_id))
         rows = self._conn().execute(
@@ -892,6 +903,7 @@ class Database:
         for group in grouped.values():
             group.pop("_name_source", None)
             group["sources"].sort()
+            group["sources"] = ",".join(group["sources"])
         return sorted(grouped.values(), key=lambda item: (-item["count"], item["name"].lower()))
 
     def upsert_image_hash(self, source, illust_id, page_index, data: dict):
@@ -1034,6 +1046,7 @@ class Database:
                 for row in pairs
                 if row["origin"] == "download" and row["fresh_source"] is not None
             }
+            fresh_ref = sorted(fresh_refs)[0] if fresh_refs else None
             origin = "download" if any(row["origin"] == "download" for row in pairs) else "scan"
             latest = max(row["created_at"] for row in pairs)
             items = []
@@ -1056,10 +1069,9 @@ class Database:
                 "distance": min(int(row["distance"]) for row in pairs),
                 "origin": origin,
                 "fresh_ref": (
-                    {"source": next(iter(fresh_refs))[0],
-                     "illust_id": next(iter(fresh_refs))[1],
-                     "page_index": next(iter(fresh_refs))[2]}
-                    if fresh_refs else None
+                    {"source": fresh_ref[0], "illust_id": fresh_ref[1],
+                     "page_index": fresh_ref[2]}
+                    if fresh_ref else None
                 ),
                 "items": items,
                 "_latest": latest,
