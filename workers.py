@@ -19,11 +19,10 @@ class HashScanWorker(QThread):
     finished_summary = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, db, config, force=False):
+    def __init__(self, db, config):
         super().__init__()
         self.db = db
         self.config = config
-        self.force = bool(force)
         self._stop_event = threading.Event()
 
     def stop(self):
@@ -54,14 +53,6 @@ class HashScanWorker(QThread):
         stopped = False
         try:
             items = self.db.get_images_missing_hashes()
-            # A forced scan is useful after changing the threshold or repairing
-            # files.  Keep it bounded to rows currently present in images.
-            if self.force:
-                rows = self.db._conn().execute(
-                    "SELECT source, illust_id, page_index, file_path "
-                    "FROM images ORDER BY source, illust_id, page_index"
-                ).fetchall()
-                items = [dict(row) for row in rows]
 
             total = len(items)
             computed = []

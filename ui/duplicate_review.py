@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 import library_service
-from ui.dialogs import ask
+from ui.dialogs import ask, error, info
 from ui.liquid_glass import LiquidGlassPanel
 from workers import HashScanWorker
 
@@ -84,9 +84,11 @@ class DuplicateReviewWidget(QWidget):
         toolbar.addWidget(threshold_label)
         self.threshold_spin = QSpinBox()
         self.threshold_spin.setRange(2, 20)
-        self.threshold_spin.setValue(
-            max(2, min(20, int(self._config_get("dedup_phash_threshold", 8) or 8)))
-        )
+        try:
+            threshold = int(self._config_get("dedup_phash_threshold", 8))
+        except (TypeError, ValueError):
+            threshold = 8
+        self.threshold_spin.setValue(max(2, min(20, threshold)))
         self.threshold_spin.setToolTip("pHash 汉明距离阈值，越小越严格")
         self.threshold_spin.valueChanged.connect(self._on_threshold_changed)
         toolbar.addWidget(self.threshold_spin)
@@ -95,6 +97,11 @@ class DuplicateReviewWidget(QWidget):
         self.scan_button.setObjectName("primaryBtn")
         self.scan_button.clicked.connect(self.start_scan)
         toolbar.addWidget(self.scan_button)
+
+        self.stop_button = QPushButton("停止扫描")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_scan)
+        toolbar.addWidget(self.stop_button)
 
         refresh_button = QPushButton("刷新")
         refresh_button.clicked.connect(self.refresh_groups)
@@ -302,21 +309,52 @@ class DuplicateReviewWidget(QWidget):
             "illust_id": int(kept["illust_id"]),
             "page_index": int(kept["page_index"]),
         }
-        deleted = 0
+        expected = len(others)
+        deleted_paths = []
+        delete_errors = []
         for item in others:
-            deleted += len(
-                library_service.delete_duplicate_image(
-                    self.db,
-                    item["source"],
-                    item["illust_id"],
-                    item["page_index"],
-                    kept_ref=kept_ref,
-                    reason="hash_duplicate",
+            try:
+                deleted_paths.extend(
+                    library_service.delete_duplicate_image(
+                        self.db,
+                        item["source"],
+                        item["illust_id"],
+                        item["page_index"],
+                        kept_ref=kept_ref,
+                        reason="hash_duplicate",
+                    )
                 )
+            except Exception as exc:
+                delete_errors.append(exc)
+
+        try:
+            self.refresh_groups()
+        except Exception:
+            # A refresh failure must not turn a completed delete into an
+            # unhandled exception in the button callback.
+            pass
+
+        deleted = len(deleted_paths)
+        if delete_errors or (expected > 0 and deleted == 0):
+            error(
+                self,
+                "删除失败",
+                "删除失败（文件可能被占用或无权限）",
             )
-        self.refresh_groups()
+            self._set_status("删除失败（文件可能被占用或无权限）")
+            return
+        if deleted < expected:
+            info(
+                self,
+                "部分删除失败",
+                f"部分删除失败（已删除 {deleted}/{expected} 个文件）",
+            )
+            self.library_changed.emit()
+            self._set_status(f"部分删除失败（已删除 {deleted}/{expected} 个文件）")
+            return
+
         self.library_changed.emit()
-        self._set_status(f"已删除 {deleted} 个文件")
+        self._set_status(f"已删除 {deleted}/{expected} 个文件")
 
     def _on_threshold_changed(self, value):
         self._config_set("dedup_phash_threshold", int(value))
@@ -342,6 +380,7 @@ class DuplicateReviewWidget(QWidget):
         self._scan_worker.finished_summary.connect(self._on_scan_finished)
         self._scan_worker.failed.connect(self._on_scan_failed)
         self.scan_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
@@ -350,6 +389,7 @@ class DuplicateReviewWidget(QWidget):
 
     def _on_scan_finished(self, summary):
         self.scan_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
         self.progress_bar.setVisible(False)
         self.refresh_groups()
         if summary.get("stopped"):
@@ -365,6 +405,7 @@ class DuplicateReviewWidget(QWidget):
 
     def _on_scan_failed(self, message):
         self.scan_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
         self.progress_bar.setVisible(False)
         self._set_status(f"扫描失败：{message}")
 
@@ -380,3 +421,5 @@ class DuplicateReviewWidget(QWidget):
         self.stop_scan()
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.wait(3000)
+        self.scan_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
