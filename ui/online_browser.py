@@ -28,6 +28,7 @@ from ui.dialogs import error, info
 from ui.liquid_glass import LiquidGlassPanel
 from ui.music_icons import music_icon
 from ui.online_viewer import OnlineImageViewerDialog
+from providers.base import FeedMode
 from workers import (
     ArtistAvatarWorker,
     AvatarBatchWorker,
@@ -115,6 +116,7 @@ class OnlineIllustCard(LiquidGlassPanel):
         parent=None,
         provider=None,
         avatar_path: str = "",
+        show_bookmark: bool = True,
     ):
         super().__init__(
             parent, radius=18, tone="card", blur=14, hoverable=True, object_name="card"
@@ -152,6 +154,7 @@ class OnlineIllustCard(LiquidGlassPanel):
         self.heart_btn.setToolTip("收藏 / 取消收藏")
         self.heart_btn.clicked.connect(lambda: self.bookmark_clicked.emit(self.illust))
         self._refresh_heart()
+        self.heart_btn.setVisible(bool(show_bookmark))
         self.heart_btn.raise_()
 
         title = illust.get("title", "") or "无标题"
@@ -268,6 +271,48 @@ class OnlineBrowserWidget(QWidget):
     def active_provider(self):
         return self.registry.get(self.current_source_id)
 
+    @property
+    def active_source(self) -> str:
+        return self.current_source_id or "pixiv"
+
+    def _provider_ready(self, provider) -> bool:
+        """Whether the provider can load feeds / previews / downloads right now."""
+        return bool(
+            provider
+            and (
+                provider.is_logged_in
+                or getattr(provider, "supports_anonymous_browse", False)
+            )
+        )
+
+    def _apply_provider_modes(self, provider, reset_mode: bool = True):
+        """Populate the mode / ranking selectors from the provider's declaration."""
+        modes = list(provider.get_feed_modes()) if provider else [FeedMode("latest", "最新作品")]
+        if not modes:
+            modes = [FeedMode("latest", "最新作品")]
+        ranks = list(provider.get_ranking_modes()) if provider else []
+
+        self.mode_combo.blockSignals(True)
+        self.mode_combo.clear()
+        for mode in modes:
+            self.mode_combo.addItem(mode.label, mode.id)
+        self.mode_combo.blockSignals(False)
+
+        self.rank_combo.blockSignals(True)
+        self.rank_combo.clear()
+        for rank in ranks:
+            self.rank_combo.addItem(rank.label, rank.id)
+        self.rank_combo.blockSignals(False)
+
+        if reset_mode:
+            self.mode_combo.blockSignals(True)
+            self.mode_combo.setCurrentIndex(0)
+            self.mode_combo.blockSignals(False)
+            self.current_mode = modes[0].id
+        self.rank_combo.setVisible(
+            self.current_mode == "ranking" and self.rank_combo.count() > 0
+        )
+
     def _track_worker(self, worker):
         self._active_workers.append(worker)
         worker.finished.connect(lambda w=worker: self._release_worker(w))
@@ -347,24 +392,16 @@ class OnlineBrowserWidget(QWidget):
         self.site_combo.hide()
 
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("关注画师新作", "follow")
-        self.mode_combo.addItem("我的收藏", "bookmarks")
-        self.mode_combo.addItem("关注画师列表", "following_artists")
-        self.mode_combo.addItem("每日排行榜", "ranking")
-        self.mode_combo.addItem("为你推荐", "recommended")
         self.mode_combo.setMinimumWidth(132)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         nav_bar.addWidget(self.mode_combo)
 
         self.rank_combo = QComboBox()
-        self.rank_combo.addItem("日榜", "day")
-        self.rank_combo.addItem("周榜", "week")
-        self.rank_combo.addItem("月榜", "month")
-        self.rank_combo.addItem("R-18 日榜", "day_r18")
         self.rank_combo.setVisible(False)
         self.rank_combo.setMinimumWidth(92)
         self.rank_combo.currentIndexChanged.connect(lambda: self._auto_refresh_if_ready())
         nav_bar.addWidget(self.rank_combo)
+        self._apply_provider_modes(self.active_provider, reset_mode=True)
 
         nav_bar.addStretch()
 
@@ -618,11 +655,11 @@ class OnlineBrowserWidget(QWidget):
         root.addLayout(bottom)
 
     def ensure_auto_loaded(self):
-        """Auto-load the online feed the first time the user enters Online Browse while logged in."""
+        """Auto-load the online feed the first time the user enters Online Browse."""
         if self._has_auto_loaded:
             return
         provider = self.active_provider
-        if provider and provider.is_logged_in:
+        if self._provider_ready(provider):
             self._has_auto_loaded = True
             self.load_feed(reset=True)
         elif provider:
@@ -630,7 +667,7 @@ class OnlineBrowserWidget(QWidget):
 
     def _auto_refresh_if_ready(self):
         provider = self.active_provider
-        if provider and provider.is_logged_in:
+        if self._provider_ready(provider):
             self._has_auto_loaded = True
             self.load_feed(reset=True)
 
@@ -721,9 +758,14 @@ class OnlineBrowserWidget(QWidget):
         self._position_popup(self.tag_panel, self.tag_picker_btn)
         self.tag_panel.show()
         self.tag_panel.raise_()
-        if self._tag_source == "fav":
-            stats = self.db.get_online_bookmark_stats()
-            if stats["count"] == 0 and self.active_provider and self.active_provider.is_logged_in:
+        if (
+            self._tag_source == "fav"
+            and self.active_provider is not None
+            and getattr(self.active_provider, "supports_bookmark_tag_sync", False)
+            and self.active_provider.is_logged_in
+        ):
+            stats = self.db.get_online_bookmark_stats(source=self.active_source)
+            if stats["count"] == 0:
                 self._start_bookmark_sync(full=False)
         self._refresh_tool_buttons()
 
@@ -787,10 +829,10 @@ class OnlineBrowserWidget(QWidget):
             empty_msg = "等待画师作品加载后统计标签…"
             tip_prefix = "该画师已加载作品中有"
         else:
-            stats = self.db.get_online_bookmark_stats()
+            stats = self.db.get_online_bookmark_stats(source=self.active_source)
             last = stats["last_synced_at"][:16].replace("T", " ") if stats["last_synced_at"] else "未同步"
             self.fav_sync_lbl.setText(f"收藏缓存 {stats['count']} 件 · {last}")
-            tags = self.db.get_online_bookmarked_top_tags(limit=limit)
+            tags = self.db.get_online_bookmarked_top_tags(limit=limit, source=self.active_source)
             empty_msg = "暂无收藏标签，点击「同步」建立缓存。"
             tip_prefix = "线上已同步收藏中共有"
 
@@ -964,7 +1006,7 @@ class OnlineBrowserWidget(QWidget):
         need_avatars = {}
         for idx, il in enumerate(filtered):
             iid = il["illust_id"]
-            already = self.db.has_image(iid, 0) is not None
+            already = self.db.has_image(iid, 0, source=self.active_source) is not None
             cached = provider.get_cached_thumb_path(iid) if provider else None
             aid = int(il.get("artist_id", 0) or 0)
             avatar_path = None
@@ -979,6 +1021,7 @@ class OnlineBrowserWidget(QWidget):
                 cached_thumb=str(cached) if cached else "",
                 provider=provider,
                 avatar_path=str(avatar_path) if avatar_path else "",
+                show_bookmark=bool(provider and getattr(provider, "supports_bookmarks", False)),
             )
             card.artist_clicked.connect(self.load_artist)
             card.preview_clicked.connect(self._open_preview)
@@ -1064,14 +1107,25 @@ class OnlineBrowserWidget(QWidget):
             QTimer.singleShot(0, lambda v=scroll_val: self.scroll.verticalScrollBar().setValue(v))
 
     def _update_artist_header(self, fallback_avatar_url: str = ""):
+        provider = self.active_provider
         is_artist = self.current_mode == "artist" and bool(self.current_artist_id)
         self.artist_header.setVisible(is_artist)
         allow_filters = self.current_mode != "following_artists"
         self.tag_picker_btn.setVisible(allow_filters)
         if not allow_filters:
             self._close_popup(self.tag_panel, self.tag_picker_btn)
+        self.sync_bm_btn.setVisible(
+            bool(provider and getattr(provider, "supports_bookmark_tag_sync", False))
+        )
+        self.artist_follow_btn.setVisible(
+            bool(provider and getattr(provider, "supports_follow", False))
+        )
+        self.artist_dl_all_btn.setVisible(
+            bool(provider and getattr(provider, "supports_auto_download", False))
+        )
         if not is_artist:
             self._artist_follow_hint = None
+            self.artist_exclude_btn.setVisible(False)
             return
         self.artist_name_lbl.setText(self.current_artist_name or f"画师 {self.current_artist_id}")
         self.artist_id_lbl.setText(f"ID: {self.current_artist_id}")
@@ -1079,12 +1133,13 @@ class OnlineBrowserWidget(QWidget):
         if hint is not None and hint[0] == self.current_artist_id:
             self._current_artist_followed = bool(hint[1])
         else:
-            self._current_artist_followed = bool(self.db.is_artist_followed(self.current_artist_id))
+            self._current_artist_followed = bool(
+                self.db.is_artist_followed(self.current_artist_id, source=self.active_source)
+            )
         self._refresh_header_follow_btn()
         self.artist_avatar_lbl.clear()
         self.artist_avatar_lbl.setText("头像")
 
-        provider = self.active_provider
         if not provider:
             return
         cached = provider.get_cached_avatar_path(self.current_artist_id)
@@ -1123,7 +1178,7 @@ class OnlineBrowserWidget(QWidget):
                 "artist_id": self.current_artist_id,
                 "artist_name": self.current_artist_name,
                 "keyword": self.search_edit.text().strip(),
-                "ranking_mode": self.rank_combo.currentData() or "day",
+                "ranking_mode": self.rank_combo.currentData() or "",
             }
         )
         self.back_btn.setVisible(True)
@@ -1147,13 +1202,15 @@ class OnlineBrowserWidget(QWidget):
             )
         else:
             self._artist_follow_hint = None
-        rank_data = prev.get("ranking_mode") or "day"
+        rank_data = prev.get("ranking_mode") or ""
         rank_idx = self.rank_combo.findData(rank_data)
         if rank_idx >= 0:
             self.rank_combo.blockSignals(True)
             self.rank_combo.setCurrentIndex(rank_idx)
             self.rank_combo.blockSignals(False)
-        self.rank_combo.setVisible(self.current_mode == "ranking")
+        self.rank_combo.setVisible(
+            self.current_mode == "ranking" and self.rank_combo.count() > 0
+        )
 
         self.search_edit.setText(prev["keyword"])
         self._tag_source = "artist" if self.current_mode == "artist" else "fav"
@@ -1183,6 +1240,7 @@ class OnlineBrowserWidget(QWidget):
 
     def _on_site_changed(self):
         self.current_source_id = self.site_combo.currentData()
+        provider = self.active_provider
         self._feed_gen += 1
         self._has_auto_loaded = False
         self._nav_history.clear()
@@ -1190,11 +1248,7 @@ class OnlineBrowserWidget(QWidget):
         self.current_artist_id = None
         self.current_artist_name = ""
         self._artist_follow_hint = None
-        self.mode_combo.blockSignals(True)
-        self.mode_combo.setCurrentIndex(0)
-        self.mode_combo.blockSignals(False)
-        self.current_mode = self.mode_combo.currentData()
-        self.rank_combo.setVisible(False)
+        self._apply_provider_modes(provider, reset_mode=True)
         self._stop_media_workers()
         self.items.clear()
         self.artists.clear()
@@ -1204,8 +1258,7 @@ class OnlineBrowserWidget(QWidget):
         self._page_busy = False
         self._clear_grid()
         self._update_artist_header()
-        provider = self.active_provider
-        if not provider or not provider.is_logged_in:
+        if not self._provider_ready(provider):
             name = provider.display_name if provider else self.current_source_id
             self.hint_label.setText(f"请先在左侧账号菜单登录 {name}。")
             self.go_btn.setEnabled(True)
@@ -1217,13 +1270,16 @@ class OnlineBrowserWidget(QWidget):
         self.back_btn.setVisible(False)
         self.current_mode = self.mode_combo.currentData()
         if self.current_mode == "search" and not self.search_edit.text().strip():
-            # Empty search mode selection falls back to the default follow feed.
-            self.current_mode = "follow"
-            self._select_mode_combo("follow")
+            # Empty search mode selection falls back to the provider's default mode.
+            default_mode = self.mode_combo.itemData(0) or "latest"
+            self.current_mode = default_mode
+            self._select_mode_combo(default_mode)
         self.current_artist_id = None
         self.current_artist_name = ""
         self._artist_follow_hint = None
-        self.rank_combo.setVisible(self.current_mode == "ranking")
+        self.rank_combo.setVisible(
+            self.current_mode == "ranking" and self.rank_combo.count() > 0
+        )
         self._tag_source = "fav"
         self._refresh_tag_source_btns()
         if self.tag_panel.isVisible():
@@ -1293,7 +1349,7 @@ class OnlineBrowserWidget(QWidget):
             self._next_page()
             return
         provider = self.active_provider
-        if not provider or not provider.is_logged_in:
+        if not self._provider_ready(provider):
             return
         self._feed_gen += 1
         self._stop_media_workers()
@@ -1315,7 +1371,7 @@ class OnlineBrowserWidget(QWidget):
 
     def _fetch_feed_page(self, gen: int, page_index: int, cursor: Optional[dict]):
         provider = self.active_provider
-        if not provider or not provider.is_logged_in:
+        if not self._provider_ready(provider):
             return
         if self.current_mode == "following_artists":
             worker = FollowingArtistsPageWorker(
@@ -1335,8 +1391,9 @@ class OnlineBrowserWidget(QWidget):
             client=provider,
             mode=self.current_mode,
             keyword=self.search_edit.text().strip(),
-            ranking_mode=self.rank_combo.currentData() or "day",
+            ranking_mode=self.rank_combo.currentData() or "",
             artist_id=self.current_artist_id,
+            artist_name=self.current_artist_name,
             next_qs=cursor,
         )
         self._feed_worker = worker
@@ -1423,7 +1480,7 @@ class OnlineBrowserWidget(QWidget):
         else:
             self._feed_pages.append(page)
         if self.current_mode == "bookmarks" and items:
-            self.db.upsert_online_bookmarks_batch(items)
+            self.db.upsert_online_bookmarks_batch(items, source=self.active_source)
         # If we just entered artist mode and didn't have a cached avatar yet, grab it from the first work
         if self.current_mode == "artist" and items:
             first = items[0]
@@ -1467,9 +1524,9 @@ class OnlineBrowserWidget(QWidget):
 
     def _open_preview(self, illust: dict):
         provider = self.active_provider
-        if not provider or not provider.is_logged_in:
+        if not self._provider_ready(provider):
             return
-        already = self.db.has_image(illust["illust_id"], 0) is not None
+        already = self.db.has_image(illust["illust_id"], 0, source=self.active_source) is not None
         dlg = OnlineImageViewerDialog(illust, provider, self.db, self.config, already_saved=already, parent=self)
         dlg.bookmark_changed.connect(self._sync_bookmark_state)
         dlg.follow_changed.connect(self._sync_follow_state)
@@ -1480,7 +1537,11 @@ class OnlineBrowserWidget(QWidget):
 
     def _toggle_card_bookmark(self, illust: dict):
         provider = self.active_provider
-        if not provider or not provider.is_logged_in:
+        if (
+            not provider
+            or not provider.is_logged_in
+            or not getattr(provider, "supports_bookmarks", False)
+        ):
             return
         target = not bool(illust.get("is_bookmarked", False))
         w = BookmarkToggleWorker(provider, self.db, illust["illust_id"], target)
@@ -1507,10 +1568,12 @@ class OnlineBrowserWidget(QWidget):
                     matched = it
         if new_state:
             if matched is not None:
-                self.db.upsert_online_bookmark(illust_id, matched.get("tags") or [])
+                self.db.upsert_online_bookmark(
+                    illust_id, matched.get("tags") or [], source=self.active_source
+                )
                 self.bookmarked_illust.emit(matched)
         else:
-            self.db.remove_online_bookmark(illust_id)
+            self.db.remove_online_bookmark(illust_id, source=self.active_source)
         if self.tag_panel.isVisible():
             self._populate_fav_tags()
         self.status_changed.emit(f"作品 #{illust_id} {'已收藏 ♥' if new_state else '已取消收藏'}")
@@ -1530,7 +1593,7 @@ class OnlineBrowserWidget(QWidget):
             self.status_changed.emit(f"⚡ 作品 #{illust['illust_id']} 已插队到等待下载队列最前面，下一张立即下载")
             return
         provider = self.active_provider
-        if not provider or not provider.is_logged_in:
+        if not self._provider_ready(provider):
             return
         worker = SingleDownloadWorker(provider, self.db, self.config, illust)
         self._track_worker(worker)
@@ -1556,7 +1619,11 @@ class OnlineBrowserWidget(QWidget):
 
     def _start_bookmark_sync(self, full: bool = False):
         provider = self.active_provider
-        if not provider or not provider.is_logged_in:
+        if (
+            not provider
+            or not provider.is_logged_in
+            or not getattr(provider, "supports_bookmark_tag_sync", False)
+        ):
             return
         if self._bookmark_sync_worker is not None:
             return
@@ -1598,7 +1665,12 @@ class OnlineBrowserWidget(QWidget):
 
     def _toggle_header_follow(self):
         provider = self.active_provider
-        if not provider or not provider.is_logged_in or not self.current_artist_id:
+        if (
+            not provider
+            or not getattr(provider, "supports_follow", False)
+            or not provider.is_logged_in
+            or not self.current_artist_id
+        ):
             return
         self.artist_follow_btn.setEnabled(False)
         target = not self._current_artist_followed
@@ -1617,11 +1689,18 @@ class OnlineBrowserWidget(QWidget):
         error(self, "关注操作失败", err)
 
     def _refresh_header_exclude_btn(self):
-        if not self._current_artist_followed or not self.current_artist_id:
+        provider = self.active_provider
+        if (
+            not self._current_artist_followed
+            or not self.current_artist_id
+            or not (provider and getattr(provider, "supports_auto_download", False))
+        ):
             self.artist_exclude_btn.setVisible(False)
             return
         self.artist_exclude_btn.setVisible(True)
-        excluded = bool(self.db.is_artist_excluded_from_auto(self.current_artist_id))
+        excluded = bool(
+            self.db.is_artist_excluded_from_auto(self.current_artist_id, source=self.active_source)
+        )
         if excluded:
             self.artist_exclude_btn.setText("⊘ 已排除自动下载")
             self.artist_exclude_btn.setToolTip(
@@ -1637,12 +1716,15 @@ class OnlineBrowserWidget(QWidget):
     def _toggle_header_exclude(self):
         if not self.current_artist_id:
             return
-        cur = bool(self.db.is_artist_excluded_from_auto(self.current_artist_id))
+        cur = bool(
+            self.db.is_artist_excluded_from_auto(self.current_artist_id, source=self.active_source)
+        )
         target = not cur
         self.db.set_artist_excluded_from_auto(
             self.current_artist_id,
             target,
             name=self.current_artist_name or "",
+            source=self.active_source,
         )
         self._refresh_header_exclude_btn()
         if target:
@@ -1707,7 +1789,7 @@ class OnlineBrowserWidget(QWidget):
         error(self, "下载画师全部作品失败", err)
 
     def _open_illust_folder(self, illust_id: int):
-        local_row = self.db.get_illust_detail(int(illust_id))
+        local_row = self.db.get_illust_detail(int(illust_id), source=self.active_source)
         if not local_row or not local_row.get("images"):
             info(self, "提示", "未在本地找到该作品的文件记录。")
             return

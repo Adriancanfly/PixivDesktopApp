@@ -1,8 +1,26 @@
 # Pixiv 画廊助手（桌面版）
 
-一款基于 `PySide6` + `pixivpy3` 构建的 Pixiv 桌面端画廊与自动归档工具（当前版本：**v1.19.1**）。支持登录 Pixiv、自动下载关注画师与线上收藏、自动保存与更新 Pixiv 标签、占位图检测修复、多维度本地筛选浏览以及在线浏览，并预留了多站点可扩展架构。
+一款基于 `PySide6` + `pixivpy3` 构建的多站点桌面画廊与自动归档工具（当前版本：**v1.20.0**）。支持登录 Pixiv、自动下载关注画师与线上收藏、自动保存与更新 Pixiv 标签、占位图检测修复、多维度本地筛选浏览以及在线浏览；并已接入 booru 系站点 **ATFBooru**，支持多站点数据隔离与本地归档。
 
 > **⚠️ 重要声明**：本项目为**非官方**桌面客户端，仅供个人学习交流与管理自有收藏/关注作品使用。请遵守 [Pixiv 服务条款](https://www.pixiv.net/terms/)，合理控制请求频率。请勿将本项目用于批量爬取、二次分发他人版权作品或任何违法违规用途。
+
+## v1.20.0 更新内容
+
+### 新增站点：ATFBooru（booru.allthefallen.moe）
+- 支持在侧栏「站点」菜单切换到 ATFBooru，账号入口位于左下角「账号」菜单。
+- 自动完成站点 PoW 人机验证并持久化 `atf-anti-bot` Cookie，后续启动无需重复验证。
+- 支持用户名 / 密码登录，登录后可浏览包含 R-18 在内的完整内容（密码不保存，仅保存会话 Cookie）。
+- 支持「最新作品」「高分作品」「我的收藏（需登录）」浏览模式、关键词 / 标签搜索、画师作品列表、大图预览与单张原图下载入库。
+- 收藏 / 关注 / 自动批量下载暂未开放，按钮会按站点能力自动隐藏。
+
+### 多站点架构升级
+- `BaseSourceProvider` 接口收紧：新增 `FeedMode` 模式声明、站点能力标志、统一异常类型与 `artist_name` 透传。
+- 数据库新增 `source` 来源维度并使用复合主键，旧 `data/pixiv_library.db` 首次启动自动迁移为 `pixiv` 来源，数据完整保留。
+- 新站点下载目录按 `downloads/<站点>/<画师>_<ID>/` 隔离，缩略图 / 预览 / 本地缩略图缓存文件名带站点前缀。
+- 新增 `providers/booru_base.py` 通用 booru 基类，便于后续继续接入 Danbooru、Gelbooru、Yande.re 等站点。
+- 本地资料库、大图查看器、自动下载页与在线浏览界面跟随当前站点并按其能力显示对应控件。
+
+**完整变更对比 / Full Changelog**: https://github.com/Adriancanfly/PixivDesktopApp/compare/v1.19.1...v1.20.0
 
 ## v1.19.1 更新内容
 
@@ -138,7 +156,7 @@
 - 左上角「站点」菜单切换在线浏览来源，并记住上次选择。
 - 左下角「账号」菜单显示各站点账号与登录入口。Pixiv 支持网页授权和 Refresh Token 登录。
 - 滚动条和分隔条采用低对比度样式，鼠标悬停时会突出显示。
-- 当前已接入 Pixiv。自动下载、本地归档和占位图修复仍使用 Pixiv 流程，新增站点需要实现相应适配。
+- 当前已接入 Pixiv 与 ATFBooru。本地资料库支持多站点隔离；自动下载与占位图修复目前仍仅 Pixiv 可用，其他站点支持在线浏览、单张下载入库。
 
 ## 核心功能
 
@@ -240,22 +258,25 @@ python main.py
 
 ```text
 providers/
-├── base.py            # BaseSourceProvider 抽象接口 & NormalizedWork 统一数据模型
-├── pixiv_provider.py  # Pixiv 实现
-└── registry.py        # 站点注册中心
+├── base.py               # BaseSourceProvider 抽象接口、能力标志、FeedMode、统一异常
+├── pixiv_provider.py     # Pixiv 实现
+├── booru_base.py         # booru 通用基类（Cookie / HTTP / 缓存 / 下载入库 / 画师标签）
+├── atfbooru_provider.py  # ATFBooru 实现（PoW 人机验证、登录、作品映射）
+└── registry.py           # 站点注册中心
 ```
 
 为新网站（例如 Danbooru、Gelbooru、Yande.re、Konachan 等）创建适配器的基础步骤如下：
-1. 新建 `providers/<site>_provider.py`，继承 `BaseSourceProvider` 并实现对应方法。
+1. 新建 `providers/<site>_provider.py`：booru 系站点继承 `BooruProviderBase`（已封装 Cookie 持久化、代理、图片下载、缓存与下载入库），其他类型站点继承 `BaseSourceProvider`。
 2. 在 `providers/registry.py` 的 `create_default_registry()` 中调用 `registry.register(...)` 注册即可。
 
 ### 侧栏与站点账号
 
 - 左上角的「站点」菜单切换在线浏览来源，选择会在下次启动时保留。
 - 左下角的「账号」菜单列出各站点的登录入口与当前账号。
-- 各 Provider 可实现 `create_login_dialog(account_config, parent)`，返回带有 `logged_in(dict)` 信号的对话框。登录凭证通过传入的配置对象保存。
+- 各 Provider 可实现 `create_login_dialog(account_config, parent)`，返回带有 `logged_in(dict)` 信号的对话框。登录凭证通过传入的配置对象保存；需要用户名密码的 booru 站点可直接复用 `ui/booru_login_dialog.py`。
 - 支持自动恢复登录的 Provider 可实现 `create_restore_worker(account_config)`，返回带有 `finished_ok(dict)` 和 `failed(str)` 信号的未启动线程。公开作品和画师链接可分别通过 `work_url` 和 `artist_url` 提供。
-- Pixiv 保留原有配置字段。其他站点的账号设置保存在 `source_accounts` 下，代理设置共用。当前本地库和自动下载仍按 Pixiv 的 ID 与流程设计，接入其他站点的本地归档前还需为数据库、缓存及下载任务加入站点隔离。
+- 通过 `get_feed_modes()` / `get_ranking_modes()` 声明站点支持的浏览模式，通过 `supports_*` 能力标志控制界面控件显示（如收藏、关注、标签同步、自动下载、标签更新、匿名浏览等）。
+- Pixiv 保留原有配置字段。其他站点的账号设置保存在 `source_accounts` 下，代理设置共用。数据库已按 `source` 维度隔离，本地资料库与大图查看器按当前站点过滤；自动下载与占位图修复目前仍仅 Pixiv 可用。
 
 ## 本地数据目录
 

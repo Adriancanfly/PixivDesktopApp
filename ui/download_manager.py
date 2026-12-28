@@ -32,6 +32,7 @@ class DownloadManagerWidget(QWidget):
         self.registry = registry
         self.db = db
         self.config = config
+        self.source_id = "pixiv"
         self._worker = None
         self._loading_options = False
         self._build_ui()
@@ -82,6 +83,7 @@ class DownloadManagerWidget(QWidget):
         )
         desc.setWordWrap(True)
         desc.setProperty("role", "body")
+        self.intro_desc = desc
         intro_layout.addWidget(desc)
 
         opts = QHBoxLayout()
@@ -158,15 +160,43 @@ class DownloadManagerWidget(QWidget):
         root.addWidget(log_panel, 1)
 
     def _set_running_ui(self, running: bool):
-        self.start_btn.setEnabled(not running)
-        self.start_bm_btn.setEnabled(not running)
-        self.repair_btn.setEnabled(not running)
+        supported = self._auto_supported()
+        self.start_btn.setEnabled(supported and not running)
+        self.start_bm_btn.setEnabled(supported and not running)
+        self.repair_btn.setEnabled(supported and not running)
         self.stop_btn.setEnabled(running)
 
+    def _active_provider(self):
+        return self.registry.get(self.source_id)
+
+    def _auto_supported(self) -> bool:
+        provider = self._active_provider()
+        return bool(provider and getattr(provider, "supports_auto_download", False))
+
+    def set_source(self, source_id: str):
+        self.source_id = source_id or "pixiv"
+        provider = self._active_provider()
+        name = provider.display_name if provider else self.source_id
+        supported = self._auto_supported()
+        if supported:
+            self.intro_desc.setText(
+                f"支持一键自动下载你在 {name} 关注的全部画师作品，或一键自动下载你的全部线上收藏。"
+                "下载时会同步写入标签并自动跳过已下载文件，支持增量同步。"
+            )
+        else:
+            self.intro_desc.setText(
+                f"当前站点「{name}」暂不支持自动同步关注/收藏；"
+                "可在「在线探索」中浏览并单张下载作品，下载内容会归档到本地资料库的对应站点下。"
+            )
+        self._set_running_ui(self.is_running())
+
     def start_sync(self):
-        provider = self.registry.get("pixiv")
-        if not provider or not provider.is_logged_in:
-            info(self, "需要登录", "请先点击左下角「登录 Pixiv」账号。")
+        provider = self._active_provider()
+        if not provider or not getattr(provider, "supports_auto_download", False):
+            info(self, "提示", "当前站点暂不支持自动下载关注画师。")
+            return
+        if not provider.is_logged_in:
+            info(self, "需要登录", f"请先点击左下角登录 {provider.display_name} 账号。")
             return
 
         self._persist_options()
@@ -196,9 +226,12 @@ class DownloadManagerWidget(QWidget):
         self._worker.start()
 
     def start_bookmarks_sync(self):
-        provider = self.registry.get("pixiv")
-        if not provider or not provider.is_logged_in:
-            info(self, "需要登录", "请先点击左下角「登录 Pixiv」账号。")
+        provider = self._active_provider()
+        if not provider or not getattr(provider, "supports_auto_download", False):
+            info(self, "提示", "当前站点暂不支持自动下载收藏。")
+            return
+        if not provider.is_logged_in:
+            info(self, "需要登录", f"请先点击左下角登录 {provider.display_name} 账号。")
             return
 
         self._persist_options()
@@ -227,9 +260,12 @@ class DownloadManagerWidget(QWidget):
         self._worker.start()
 
     def start_repair_placeholders(self):
-        provider = self.registry.get("pixiv")
-        if not provider or not provider.is_logged_in:
-            info(self, "需要登录", "请先点击左下角「登录 Pixiv」账号。")
+        provider = self._active_provider()
+        if not provider or not getattr(provider, "supports_placeholder_repair", False):
+            info(self, "提示", "当前站点暂不支持占位图修复。")
+            return
+        if not provider.is_logged_in:
+            info(self, "需要登录", f"请先点击左下角登录 {provider.display_name} 账号。")
             return
         if self.is_running():
             return

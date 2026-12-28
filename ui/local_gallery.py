@@ -49,12 +49,16 @@ class _ThumbSignals(QObject):
 class _LocalThumbTask(QRunnable):
     """Thread-safe background thumbnail decoder + disk cache generator."""
 
-    def __init__(self, gen_id: int, illust_id: int, src_path: str, signals: _ThumbSignals):
+    def __init__(
+        self, gen_id: int, illust_id: int, src_path: str, signals: _ThumbSignals,
+        source: str = "pixiv",
+    ):
         super().__init__()
         self.gen_id = gen_id
         self.illust_id = illust_id
         self.src_path = src_path
         self.signals = signals
+        self.source = source or "pixiv"
 
     def run(self):
         src = Path(self.src_path)
@@ -62,7 +66,10 @@ class _LocalThumbTask(QRunnable):
             return
         try:
             mtime = int(src.stat().st_mtime)
-            cache_file = _cfg.LOCAL_THUMB_CACHE_DIR / f"{self.illust_id}_{mtime}.jpg"
+            cache_file = (
+                _cfg.LOCAL_THUMB_CACHE_DIR
+                / f"{self.source}_{self.illust_id}_{mtime}.jpg"
+            )
             img = QImage()
             if cache_file.exists():
                 img.load(str(cache_file))
@@ -91,7 +98,10 @@ class LocalIllustCard(LiquidGlassPanel):
     CARD_WIDTH = 208
     CARD_HEIGHT = 268
 
-    def __init__(self, illust: dict, cached_pixmap: Optional[QPixmap] = None, parent=None):
+    def __init__(
+        self, illust: dict, cached_pixmap: Optional[QPixmap] = None, parent=None,
+        show_bookmark: bool = True,
+    ):
         super().__init__(
             parent, radius=18, tone="card", blur=14, hoverable=True, object_name="card"
         )
@@ -126,6 +136,7 @@ class LocalIllustCard(LiquidGlassPanel):
             lambda: self.bookmark_clicked.emit(self.illust_id, not self.is_bookmarked)
         )
         self._refresh_heart()
+        self.heart_btn.setVisible(bool(show_bookmark))
         self.heart_btn.raise_()
 
         # Title (single line, elided).
@@ -190,6 +201,7 @@ class LocalGalleryWidget(QWidget):
         super().__init__(parent)
         self.db = db
         self.client = client
+        self.source_id = getattr(client, "source_id", "pixiv") or "pixiv"
         self.config = config
         self.selected_tags: Set[str] = set()
         self.excluded_tags: Set[str] = set()
@@ -217,7 +229,31 @@ class LocalGalleryWidget(QWidget):
         self._resize_timer.timeout.connect(self._relayout_cards)
 
         self._build_ui()
+        self._apply_capabilities()
         self.refresh_all()
+
+    def set_provider(self, provider):
+        """Switch the local library to the selected site/source."""
+        self.client = provider
+        self.source_id = getattr(provider, "source_id", "pixiv") or "pixiv"
+        self.selected_tags.clear()
+        self.excluded_tags.clear()
+        self._mem_cache.clear()
+        self.current_page = 0
+        self._gen_id += 1
+        self._apply_capabilities()
+        self._update_active_tags_label()
+        self.refresh_all()
+
+    def _apply_capabilities(self):
+        provider = self.client
+        supports_bookmarks = bool(provider and getattr(provider, "supports_bookmarks", False))
+        supports_tags = bool(provider and getattr(provider, "supports_tag_update", False))
+        self.bookmark_filter_btn.setVisible(supports_bookmarks)
+        if not supports_bookmarks:
+            self.bookmark_filter_btn.setChecked(False)
+        self.update_tags_btn.setVisible(supports_tags)
+        self.update_tags_btn.setToolTip("从当前站点重新拉取已下载作品的最新标签")
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -378,7 +414,7 @@ class LocalGalleryWidget(QWidget):
         self.artist_combo.blockSignals(True)
         self.artist_combo.clear()
         self.artist_combo.addItem("画师：全部", None)
-        for a in self.db.get_all_artists():
+        for a in self.db.get_all_artists(source=self.source_id):
             self.artist_combo.addItem(f"{a['name']} ({a['cnt']})", a["artist_id"])
             if current is not None and a["artist_id"] == current:
                 self.artist_combo.setCurrentIndex(self.artist_combo.count() - 1)
@@ -401,7 +437,7 @@ class LocalGalleryWidget(QWidget):
 
     def refresh_tags_list(self):
         search = self.tag_search_edit.text().strip()
-        tags = self.db.get_all_tags(search=search, limit=400)
+        tags = self.db.get_all_tags(search=search, limit=400, source=self.source_id)
         self.tag_list.clear()
         for t in tags:
             item = QListWidgetItem()
@@ -465,6 +501,7 @@ class LocalGalleryWidget(QWidget):
             only_bookmarked=self.bookmark_filter_btn.isChecked(),
             limit=PAGE_SIZE + 1,
             offset=offset,
+            source=self.source_id,
         )
         # Clamp to the last valid page if filters/downloads changed the total count.
         if not rows and self.current_page > 0:
@@ -474,7 +511,7 @@ class LocalGalleryWidget(QWidget):
         self._has_next_page = len(rows) > PAGE_SIZE
         self.current_results = rows[:PAGE_SIZE]
 
-        stats = self.db.get_stats()
+        stats = self.db.get_stats(source=self.source_id)
         self.stats_label.setText(
             f"本页 {len(self.current_results)} 件 | 本地总计 {stats['illusts']} 作品 / "
             f"{stats['images']} 张图片（横图 {stats['landscape']} · 竖图 {stats['portrait']} · 方图 {stats['square']}）"
@@ -547,7 +584,10 @@ class LocalGalleryWidget(QWidget):
             cached_pm = self._mem_cache.get(iid)
             if cached_pm is not None:
                 self._mem_cache.move_to_end(iid)
-            card = LocalIllustCard(il, cached_pixmap=cached_pm)
+            card = LocalIllustCard(
+                il, cached_pixmap=cached_pm,
+                show_bookmark=bool(self.client and getattr(self.client, "supports_bookmarks", False)),
+            )
             card.clicked.connect(self._open_viewer)
             card.bookmark_clicked.connect(self._toggle_local_bookmark)
             card.artist_clicked.connect(lambda aid, name: self.open_artist_online.emit(aid, name))
@@ -567,7 +607,10 @@ class LocalGalleryWidget(QWidget):
             self.grid_layout.addWidget(card, idx // cols, idx % cols)
 
             if cached_pm is None and il.get("cover_path"):
-                task = _LocalThumbTask(current_gen, iid, il["cover_path"], self._thumb_signals)
+                task = _LocalThumbTask(
+                    current_gen, iid, il["cover_path"], self._thumb_signals,
+                    source=il.get("source") or "pixiv",
+                )
                 self._pool.start(task)
 
         if need_avatars and self.client is not None:
@@ -593,8 +636,10 @@ class LocalGalleryWidget(QWidget):
                 pass
 
     def _toggle_local_bookmark(self, illust_id: int, target_state: bool):
-        if self.client is None or not getattr(self.client, "is_logged_in", False):
-            info(self, "需要登录", "请先登录 Pixiv 后再同步收藏状态。")
+        if self.client is None or not getattr(self.client, "supports_bookmarks", False):
+            return
+        if not getattr(self.client, "is_logged_in", False):
+            info(self, "需要登录", "请先登录当前站点后再同步收藏状态。")
             return
         worker = BookmarkToggleWorker(self.client, self.db, illust_id, bool(target_state))
         self._bookmark_workers.append(worker)
@@ -655,7 +700,7 @@ class LocalGalleryWidget(QWidget):
             self._resize_timer.start()
 
     def _open_viewer(self, illust_id: int):
-        detail = self.db.get_illust_detail(illust_id)
+        detail = self.db.get_illust_detail(illust_id, source=self.source_id)
         if not detail:
             return
         dlg = ImageViewerDialog(detail, self.client, self.db, self)
@@ -666,15 +711,17 @@ class LocalGalleryWidget(QWidget):
         dlg.exec()
 
     def start_update_tags(self):
+        if self.client is None or not getattr(self.client, "supports_tag_update", False):
+            return
         if not self.client.is_logged_in:
-            info(self, "需要登录", "请先点击左下角「登录 Pixiv」后再更新标签。")
+            info(self, "需要登录", "请先登录当前站点后再更新标签。")
             return
         if self._tag_worker and self._tag_worker.isRunning():
             self._tag_worker.stop()
             self.update_tags_btn.setText("更新标签")
             return
 
-        ids = self.db.get_all_illust_ids()
+        ids = self.db.get_all_illust_ids(source=self.source_id)
         if not ids:
             info(self, "提示", "本地还没有已下载的作品可更新标签。")
             return
@@ -682,14 +729,16 @@ class LocalGalleryWidget(QWidget):
         if not ask(
             self,
             "更新标签",
-            f"确定从 Pixiv 重新拉取全部已下载作品（{len(ids)} 件）的最新标签吗？",
+            f"确定从 {getattr(self.client, 'display_name', self.source_id)} 重新拉取全部已下载作品（{len(ids)} 件）的最新标签吗？",
             ok_text="开始更新",
         ):
             return
 
         delay = float(self.config.get("request_delay_sec", 0.45))
         self.update_tags_btn.setText("停止更新")
-        self._tag_worker = UpdateTagsWorker(self.client, self.db, ids, delay=delay)
+        self._tag_worker = UpdateTagsWorker(
+            self.client, self.db, ids, delay=delay, source=self.source_id
+        )
         self._tag_worker.progress.connect(
             lambda cur, tot, msg: self.progress_changed.emit(cur, tot, msg)
         )

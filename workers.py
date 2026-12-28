@@ -8,14 +8,16 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 import config as _cfg
-from pixiv_client import UnavailableIllustError
+from providers.base import UnavailableIllustError
 
 
 
 
 def _remove_local_thumb_cache(illust_id: int):
     try:
-        for f in _cfg.LOCAL_THUMB_CACHE_DIR.glob(f"{int(illust_id)}_*.jpg"):
+        files = list(_cfg.LOCAL_THUMB_CACHE_DIR.glob(f"{int(illust_id)}_*.jpg"))
+        files += list(_cfg.LOCAL_THUMB_CACHE_DIR.glob(f"*_{int(illust_id)}_*.jpg"))
+        for f in files:
             try:
                 f.unlink()
             except Exception:
@@ -436,12 +438,13 @@ class UpdateTagsWorker(QThread):
     finished_summary = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, client, db, illust_ids: List[int], delay: float = 0.45):
+    def __init__(self, client, db, illust_ids: List[int], delay: float = 0.45, source=None):
         super().__init__()
         self.client = client
         self.db = db
         self.illust_ids = illust_ids
         self.delay = delay
+        self.source = source or getattr(client, "source_id", "pixiv") or "pixiv"
         self._stop_flag = False
 
     def stop(self):
@@ -467,6 +470,7 @@ class UpdateTagsWorker(QThread):
                         total_view=detail.get("total_view", 0),
                         x_restrict=detail.get("x_restrict", 0),
                         tags=detail.get("tags", []),
+                        source=self.source,
                     )
                     if added:
                         updated_works += 1
@@ -501,6 +505,7 @@ class OnlineFeedWorker(QThread):
         ranking_mode: str = "day",
         search_sort: str = "date_desc",
         artist_id: Optional[int] = None,
+        artist_name: str = "",
         next_qs: Optional[dict] = None,
     ):
         super().__init__()
@@ -510,6 +515,7 @@ class OnlineFeedWorker(QThread):
         self.ranking_mode = ranking_mode
         self.search_sort = search_sort
         self.artist_id = artist_id
+        self.artist_name = artist_name
         self.next_qs = next_qs
 
     def run(self):
@@ -520,6 +526,7 @@ class OnlineFeedWorker(QThread):
                 ranking_mode=self.ranking_mode,
                 search_sort=self.search_sort,
                 artist_id=self.artist_id,
+                artist_name=self.artist_name,
                 next_qs=self.next_qs,
             )
             self.finished_ok.emit(illusts, parsed_next)
@@ -673,7 +680,8 @@ class BookmarkToggleWorker(QThread):
                 self.provider.add_bookmark(self.illust_id)
             else:
                 self.provider.remove_bookmark(self.illust_id)
-            self.db.set_illust_bookmarked(self.illust_id, self.target_state)
+            source = getattr(self.provider, "source_id", "pixiv") or "pixiv"
+            self.db.set_illust_bookmarked(self.illust_id, self.target_state, source=source)
             self.finished_ok.emit(self.illust_id, self.target_state)
         except Exception as e:
             self.failed.emit(str(e))
@@ -696,7 +704,8 @@ class FollowArtistWorker(QThread):
                 self.provider.follow_artist(self.artist_id)
             else:
                 self.provider.unfollow_artist(self.artist_id)
-            self.db.set_artist_followed(self.artist_id, self.target_state)
+            source = getattr(self.provider, "source_id", "pixiv") or "pixiv"
+            self.db.set_artist_followed(self.artist_id, self.target_state, source=source)
             self.finished_ok.emit(self.artist_id, self.target_state)
         except Exception as e:
             self.failed.emit(str(e))

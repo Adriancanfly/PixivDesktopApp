@@ -1,3 +1,5 @@
+import json
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
@@ -34,7 +36,9 @@ class MainWindow(FramelessMainWindow):
         self.background_renderer = BackgroundRenderer()
         self._apply_appearance(appearance_options(self.config))
         self.db = Database(DB_PATH)
-        self.registry = create_default_registry(proxy=self.config.get("proxy", ""))
+        self.registry = create_default_registry(
+            proxy=self.config.get("proxy", ""), config=self.config
+        )
         self.pixiv_provider = self.registry.get("pixiv")
         if self.pixiv_provider is not None and hasattr(self.pixiv_provider, "client"):
             self.pixiv_provider.client.set_token_update_callback(self._on_pixiv_token_refreshed)
@@ -112,7 +116,9 @@ class MainWindow(FramelessMainWindow):
         column.addWidget(header)
 
         self.stack = QStackedWidget()
-        self.local_page = LocalGalleryWidget(self.db, self.pixiv_provider, self.config)
+        self.local_page = LocalGalleryWidget(
+            self.db, self.registry.get(self.source_id), self.config
+        )
         self.online_page = OnlineBrowserWidget(self.registry, self.db, self.config)
         self.download_page = DownloadManagerWidget(self.registry, self.db, self.config)
         for page in (self.local_page, self.online_page, self.download_page):
@@ -133,7 +139,8 @@ class MainWindow(FramelessMainWindow):
         self.online_page.progress_changed.connect(self._update_status_progress)
         self.online_page.bookmarked_illust.connect(self._on_online_bookmarked)
         self.online_page.priority_enqueue_cb = lambda item: (
-            self.source_id == "pixiv" and self.download_page.enqueue_priority_download(item)
+            self.source_id == self.download_page.source_id
+            and self.download_page.enqueue_priority_download(item)
         )
         self.download_page.library_updated.connect(self.local_page.refresh_all)
         self.download_page.progress_changed.connect(self._update_status_progress)
@@ -149,6 +156,7 @@ class MainWindow(FramelessMainWindow):
         status.addPermanentWidget(self.global_progress)
         status.showMessage("就绪")
         self.online_page.set_source(self.source_id)
+        self.download_page.set_source(self.source_id)
         self._switch_page(0)
         self._refresh_update_btn_label()
 
@@ -160,14 +168,14 @@ class MainWindow(FramelessMainWindow):
         title, subtitle = (
             ("本地资料库", "浏览已保存的作品、画师与标签"),
             ("在线探索", f"在 {source_name} 浏览作品、关注与收藏"),
-            ("自动下载", "Pixiv 同步、下载与占位图修复"),
+            ("自动下载", f"{source_name} 同步、下载与占位图修复"),
         )[index]
         self.page_title.setText(title)
         self.page_subtitle.setText(subtitle)
         chip = (
             "本地归档",
             f"{source_name} 在线",
-            "Pixiv 同步",
+            f"{source_name} 同步",
         )[index]
         self.header_chip.setText(chip)
         if index == 1:
@@ -179,12 +187,16 @@ class MainWindow(FramelessMainWindow):
         self.source_id = source_id
         self.config.set("active_source", source_id)
         self.sidebar.refresh_source(source_id)
+        provider = self.registry.get(source_id)
+        self.local_page.set_provider(provider)
+        self.download_page.set_source(source_id)
         self.online_page.set_source(source_id)
-        self._switch_page(1)
+        self._switch_page(self.stack.currentIndex())
 
     def _open_artist_online(self, artist_id, artist_name):
-        if self.source_id != "pixiv":
-            self._switch_source("pixiv")
+        target_source = self.local_page.source_id
+        if self.source_id != target_source:
+            self._switch_source(target_source)
         self._switch_page(1)
         self.online_page._has_auto_loaded = True
         self.online_page.load_artist(artist_id, artist_name)
@@ -251,12 +263,22 @@ class MainWindow(FramelessMainWindow):
 
     def _on_logged_in(self, source_id, info):
         account = SourceAccountConfig(self.config, source_id)
-        for key in ("refresh_token", "user_id", "user_name", "user_account"):
-            if key in info:
-                account.set(key, info[key], auto_save=False)
-        self.config.save()
-        self.sidebar.refresh_source(self.source_id)
         provider = self.registry.get(source_id)
+        for key, value in (info or {}).items():
+            # Persist every JSON-serialisable credential field so new sites can
+            # store cookies / api keys / usernames without touching this code.
+            try:
+                json.dumps(value)
+            except (TypeError, ValueError):
+                continue
+            account.set(key, value, auto_save=False)
+        self.config.save()
+        if provider is not None:
+            try:
+                provider.apply_account_info(info or {})
+            except Exception:
+                pass
+        self.sidebar.refresh_source(self.source_id)
         name = info.get("user_name") or info.get("user_account") or "已登录"
         self.statusBar().showMessage(f"{provider.display_name} · {name}", 5000)
         if source_id == self.source_id:
@@ -326,7 +348,10 @@ class MainWindow(FramelessMainWindow):
             self.statusBar().showMessage(msg, 6000)
 
     def _on_online_bookmarked(self, illust):
-        if self.source_id == "pixiv" and self.download_page.running_mode() == "bookmarks":
+        if (
+            self.source_id == self.download_page.source_id
+            and self.download_page.running_mode() == "bookmarks"
+        ):
             if self.download_page.enqueue_priority_download(illust):
                 self.statusBar().showMessage(f"已优先排入作品 #{illust['illust_id']}", 6000)
 

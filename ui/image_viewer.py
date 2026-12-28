@@ -42,12 +42,17 @@ class ImageViewerDialog(GlassDialog):
         self.detail = illust_detail
         self.client = client
         self.db = db
+        self.source_id = (
+            illust_detail.get("source")
+            or getattr(client, "source_id", "pixiv")
+            or "pixiv"
+        )
         self.illust_id = illust_detail["illust_id"]
         self.artist_id = illust_detail["artist_id"]
         self.is_bookmarked = bool(illust_detail.get("is_bookmarked", False))
         self.is_followed = bool(
             illust_detail.get("artist_is_followed", False)
-            or db.is_artist_followed(self.artist_id)
+            or db.is_artist_followed(self.artist_id, source=self.source_id)
         )
         self.images = illust_detail.get("images") or []
         self.page_idx = 0
@@ -172,15 +177,21 @@ class ImageViewerDialog(GlassDialog):
         self.bookmark_btn.setProperty("variant", "pink")
         self._refresh_bookmark_btn()
         self.bookmark_btn.clicked.connect(self._toggle_bookmark)
+        self.bookmark_btn.setVisible(
+            bool(self.client and getattr(self.client, "supports_bookmarks", False))
+        )
         side_layout.addWidget(self.bookmark_btn)
 
         self.follow_btn = QPushButton()
         self.follow_btn.setProperty("variant", "blue")
         self._refresh_follow_btn()
         self.follow_btn.clicked.connect(self._toggle_follow)
+        self.follow_btn.setVisible(
+            bool(self.client and getattr(self.client, "supports_follow", False))
+        )
         side_layout.addWidget(self.follow_btn)
 
-        tag_title = QLabel("Pixiv 标签（点击搜索）：")
+        tag_title = QLabel("作品标签（点击搜索）：")
         tag_title.setProperty("role", "accent")
         side_layout.addWidget(tag_title)
 
@@ -197,13 +208,16 @@ class ImageViewerDialog(GlassDialog):
         self.refresh_btn = QPushButton("更新此作品标签")
         self.refresh_btn.setObjectName("primaryBtn")
         self.refresh_btn.clicked.connect(self._update_this_tags)
+        self.refresh_btn.setVisible(
+            bool(self.client and getattr(self.client, "supports_tag_update", False))
+        )
         side_layout.addWidget(self.refresh_btn)
 
-        open_pixiv_btn = QPushButton("在浏览器打开 Pixiv")
-        open_pixiv_btn.clicked.connect(
-            lambda: webbrowser.open(f"https://www.pixiv.net/artworks/{self.illust_id}")
-        )
-        side_layout.addWidget(open_pixiv_btn)
+        work_url = self.client.work_url(self.illust_id) if self.client else ""
+        open_web_btn = QPushButton("在浏览器打开作品")
+        open_web_btn.setEnabled(bool(work_url))
+        open_web_btn.clicked.connect(lambda: webbrowser.open(work_url) if work_url else None)
+        side_layout.addWidget(open_web_btn)
 
         open_dir_btn = QPushButton("打开所在文件夹")
         open_dir_btn.clicked.connect(self._open_folder)
@@ -226,8 +240,10 @@ class ImageViewerDialog(GlassDialog):
         theme.set_prop(self.follow_btn, "active", bool(self.is_followed))
 
     def _toggle_bookmark(self):
+        if not self.client or not getattr(self.client, "supports_bookmarks", False):
+            return
         if not self.client.is_logged_in:
-            info(self, "需要登录", "请先登录 Pixiv 账号后再收藏作品。")
+            info(self, "需要登录", "请先登录当前站点账号后再收藏作品。")
             return
         self.bookmark_btn.setEnabled(False)
         target = not self.is_bookmarked
@@ -249,8 +265,10 @@ class ImageViewerDialog(GlassDialog):
         error(self, "收藏操作失败", err)
 
     def _toggle_follow(self):
+        if not self.client or not getattr(self.client, "supports_follow", False):
+            return
         if not self.client.is_logged_in:
-            info(self, "需要登录", "请先登录 Pixiv 账号后再关注画师。")
+            info(self, "需要登录", "请先登录当前站点账号后再关注画师。")
             return
         self.follow_btn.setEnabled(False)
         target = not self.is_followed
@@ -396,12 +414,16 @@ class ImageViewerDialog(GlassDialog):
             subprocess.Popen(["xdg-open", str(folder)])
 
     def _update_this_tags(self):
+        if not self.client or not getattr(self.client, "supports_tag_update", False):
+            return
         if not self.client.is_logged_in:
-            info(self, "需要登录", "请先登录 Pixiv 账号后再更新标签。")
+            info(self, "需要登录", "请先登录当前站点账号后再更新标签。")
             return
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("正在更新…")
-        w = UpdateTagsWorker(self.client, self.db, [self.illust_id], delay=0.0)
+        w = UpdateTagsWorker(
+            self.client, self.db, [self.illust_id], delay=0.0, source=self.source_id
+        )
         self._track_worker(w)
         w.finished_summary.connect(self._on_tags_updated)
         w.failed.connect(self._on_tags_failed)
@@ -410,7 +432,7 @@ class ImageViewerDialog(GlassDialog):
     def _on_tags_updated(self, summary: dict):
         self.refresh_btn.setEnabled(True)
         self.refresh_btn.setText("更新此作品标签")
-        fresh = self.db.get_illust_detail(self.illust_id)
+        fresh = self.db.get_illust_detail(self.illust_id, source=self.source_id)
         if fresh:
             self.detail = fresh
             self._populate_tags()

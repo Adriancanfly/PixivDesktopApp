@@ -23,6 +23,10 @@ hiddenimports = [
     "PIL.ImageOps",
     "PIL.ImageDraw",
     "PySide6.QtSvg",
+    "ui.booru_login_dialog",
+    "ui.login_dialog",
+    "providers.atfbooru_provider",
+    "providers.booru_base",
 ]
 for package in ("pixivpy3",):
     pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)

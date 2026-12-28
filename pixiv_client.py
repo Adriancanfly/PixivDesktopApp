@@ -112,8 +112,7 @@ _PLACEHOLDER_PATTERNS = (
 )
 
 
-class UnavailableIllustError(RuntimeError):
-    """Raised when an artwork is confirmed deleted, private, MyPixiv-only, or restricted."""
+from providers.base import UnavailableIllustError
 
 
 def is_placeholder_url(url: str) -> bool:

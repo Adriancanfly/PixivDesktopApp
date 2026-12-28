@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from pixiv_client import PixivClient
-from .base import BaseSourceProvider
+from .base import BaseSourceProvider, FeedMode
 
 
 class PixivProvider(BaseSourceProvider):
@@ -12,8 +12,56 @@ class PixivProvider(BaseSourceProvider):
     display_name = "Pixiv"
     base_url = "https://www.pixiv.net"
 
+    supports_anonymous_browse = False
+    supports_bookmarks = True
+    supports_follow = True
+    supports_following_list = True
+    supports_bookmark_tag_sync = True
+    supports_auto_download = True
+    supports_placeholder_repair = True
+    supports_artist_page = True
+    supports_tag_update = True
+
     def __init__(self, proxy: str = ""):
         self.client = PixivClient(proxy=proxy)
+
+    def get_feed_modes(self) -> List[FeedMode]:
+        return [
+            FeedMode("follow", "关注画师新作", requires_login=True),
+            FeedMode("bookmarks", "我的收藏", requires_login=True),
+            FeedMode("following_artists", "关注画师列表", requires_login=True),
+            FeedMode("ranking", "每日排行榜", requires_login=True),
+            FeedMode("recommended", "为你推荐", requires_login=True),
+        ]
+
+    def get_ranking_modes(self) -> List[FeedMode]:
+        return [
+            FeedMode("day", "日榜"),
+            FeedMode("week", "周榜"),
+            FeedMode("month", "月榜"),
+            FeedMode("day_r18", "R-18 日榜"),
+        ]
+
+    def download_image_bytes(
+        self, url: str, timeout: int = 30, retries: int = 4, progress_cb=None
+    ) -> bytes:
+        return self.client.download_image_bytes(
+            url, timeout=timeout, retries=retries, progress_cb=progress_cb
+        )
+
+    def get_preview_url(self, illust: dict, page_index: int) -> str:
+        """Prefer Pixiv's compressed large/master1200 URL for faster previews."""
+        large_url = illust.get("large_url") or ""
+        urls = list(illust.get("original_urls") or [])
+        original_url = urls[page_index] if 0 <= page_index < len(urls) else ""
+        if page_index == 0 and large_url:
+            return large_url
+        if "/img-original/" in original_url:
+            stem = original_url.replace("/img-original/", "/img-master/", 1)
+            dot = stem.rfind(".")
+            if dot > 0:
+                return stem[:dot] + "_master1200.jpg"
+        return large_url or original_url
 
     def create_login_dialog(self, account_config, parent=None):
         from ui.login_dialog import LoginDialog
@@ -90,6 +138,7 @@ class PixivProvider(BaseSourceProvider):
         ranking_mode: str = "day",
         search_sort: str = "date_desc",
         artist_id: Optional[int] = None,
+        artist_name: str = "",
         next_qs: Optional[dict] = None,
     ) -> Tuple[List[dict], Optional[dict]]:
         items, cursor = self.client.fetch_online_feed(

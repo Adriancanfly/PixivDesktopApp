@@ -53,7 +53,7 @@ class NavigationSidebar(LiquidGlassPanel):
         title = QLabel("画廊")
         title.setObjectName("brandLabel")
         brand_text.addWidget(title)
-        subtitle = QLabel("PIXIV GALLERY")
+        subtitle = QLabel("ART GALLERY")
         subtitle.setObjectName("brandSub")
         brand_text.addWidget(subtitle)
         brand.addLayout(brand_text)

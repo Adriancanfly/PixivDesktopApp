@@ -40,19 +40,6 @@ def _is_valid_image_file(path: Path) -> bool:
         return False
 
 
-def _to_fast_preview_url(original_url: str, fallback_large_url: str = "", page_index: int = 0) -> str:
-    """Prefer Pixiv's fast compressed large/master1200 URL for previews (5-15x faster than raw PNG)."""
-    if page_index == 0 and fallback_large_url:
-        return fallback_large_url
-    if "/img-original/" in original_url:
-        # Convert .../img-original/img/.../123_p0.png -> .../img-master/img/.../123_p0_master1200.jpg
-        stem = original_url.replace("/img-original/", "/img-master/", 1)
-        dot = stem.rfind(".")
-        if dot > 0:
-            return stem[:dot] + "_master1200.jpg"
-    return fallback_large_url or original_url
-
-
 class CircularProgressRing(QWidget):
     """Sleek animated circular progress indicator with optional percentage text."""
 
@@ -141,7 +128,7 @@ class _OnlinePreviewStreamWorker(QThread):
         self._stop_flag = True
 
     def run(self):
-        client = self.provider.client if hasattr(self.provider, "client") else self.provider
+        client = self.provider
 
         def _prog(done, total):
             if self._stop_flag:
@@ -176,6 +163,7 @@ class _OnlinePreviewStreamWorker(QThread):
                     w,
                     h,
                     len(data),
+                    source=getattr(self.provider, "source_id", "pixiv") or "pixiv",
                 )
                 self.finished_ok.emit(self.illust_id, self.page_index, str(target), True)
                 return
@@ -185,7 +173,11 @@ class _OnlinePreviewStreamWorker(QThread):
 
         # Case B: Fast preview cache (master1200 / large_url)
         ext = ".jpg"
-        cache_path = _cfg.ONLINE_PREVIEW_CACHE_DIR / f"{self.illust_id}_p{self.page_index}_fast{ext}"
+        source_id = getattr(self.provider, "source_id", "unknown") or "unknown"
+        cache_path = (
+            _cfg.ONLINE_PREVIEW_CACHE_DIR
+            / f"{source_id}_{self.illust_id}_p{self.page_index}_fast{ext}"
+        )
         if cache_path.exists() and _is_valid_image_file(cache_path):
             self.finished_ok.emit(self.illust_id, self.page_index, str(cache_path), False)
             return
@@ -229,7 +221,9 @@ class OnlineImageViewerDialog(GlassDialog):
         self.is_bookmarked = bool(illust.get("is_bookmarked", False))
         self.is_followed = bool(
             illust.get("artist_is_followed", False)
-            or db.is_artist_followed(self.artist_id)
+            or db.is_artist_followed(
+                self.artist_id, source=getattr(provider, "source_id", "pixiv") or "pixiv"
+            )
         )
         self.already_saved = already_saved
 
@@ -389,12 +383,18 @@ class OnlineImageViewerDialog(GlassDialog):
         self.bookmark_btn.setProperty("variant", "pink")
         self._refresh_bookmark_btn()
         self.bookmark_btn.clicked.connect(self._toggle_bookmark)
+        self.bookmark_btn.setVisible(
+            bool(self.provider is not None and getattr(self.provider, "supports_bookmarks", False))
+        )
         sl.addWidget(self.bookmark_btn)
 
         self.follow_btn = QPushButton()
         self.follow_btn.setProperty("variant", "blue")
         self._refresh_follow_btn()
         self.follow_btn.clicked.connect(self._toggle_follow)
+        self.follow_btn.setVisible(
+            bool(self.provider is not None and getattr(self.provider, "supports_follow", False))
+        )
         sl.addWidget(self.follow_btn)
 
         self.dl_btn = QPushButton("已下载" if self.already_saved else "下载原图并打标")
@@ -460,6 +460,8 @@ class OnlineImageViewerDialog(GlassDialog):
         theme.set_prop(self.follow_btn, "active", bool(self.is_followed))
 
     def _toggle_bookmark(self):
+        if not self.provider or not getattr(self.provider, "supports_bookmarks", False):
+            return
         if not self.provider or not self.provider.is_logged_in:
             info(self, "需要登录", "请先登录当前站点后再收藏。")
             return
@@ -482,6 +484,8 @@ class OnlineImageViewerDialog(GlassDialog):
         error(self, "收藏操作失败", err)
 
     def _toggle_follow(self):
+        if not self.provider or not getattr(self.provider, "supports_follow", False):
+            return
         if not self.provider or not self.provider.is_logged_in:
             info(self, "需要登录", "请先登录当前站点后再关注画师。")
             return
@@ -504,7 +508,10 @@ class OnlineImageViewerDialog(GlassDialog):
         error(self, "关注操作失败", err)
 
     def _download_work(self):
-        if not self.provider or not self.provider.is_logged_in:
+        if not self.provider or not (
+            self.provider.is_logged_in
+            or getattr(self.provider, "supports_anonymous_browse", False)
+        ):
             return
         self.dl_btn.setEnabled(False)
         self.dl_btn.setText("正在下载…")
@@ -546,7 +553,9 @@ class OnlineImageViewerDialog(GlassDialog):
 
         # 1. Local-first: check DB record for this exact page
         repair_target: Optional[str] = None
-        local_row = self.db.get_illust_detail(self.illust_id)
+        local_row = self.db.get_illust_detail(
+            self.illust_id, source=getattr(self.provider, "source_id", "pixiv") or "pixiv"
+        )
         if local_row:
             for im in local_row.get("images") or []:
                 if int(im.get("page_index", -1)) == self.page_idx:
@@ -575,7 +584,7 @@ class OnlineImageViewerDialog(GlassDialog):
             self.source_badge.setText("来源：在线预览")
 
         orig_url = self.original_urls[self.page_idx]
-        fast_url = _to_fast_preview_url(orig_url, self.large_url, self.page_idx)
+        fast_url = self.provider.get_preview_url(self.illust, self.page_idx) or orig_url
 
         w = _OnlinePreviewStreamWorker(
             provider=self.provider,
@@ -682,7 +691,9 @@ class OnlineImageViewerDialog(GlassDialog):
         self.accept()
 
     def _open_folder(self):
-        local_row = self.db.get_illust_detail(self.illust_id)
+        local_row = self.db.get_illust_detail(
+            self.illust_id, source=getattr(self.provider, "source_id", "pixiv") or "pixiv"
+        )
         if not local_row or not local_row.get("images"):
             info(self, "提示", "未在本地找到该作品的文件记录。")
             return
