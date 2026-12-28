@@ -22,8 +22,10 @@ class PixivProvider(BaseSourceProvider):
     supports_artist_page = True
     supports_tag_update = True
 
-    def __init__(self, proxy: str = ""):
+    def __init__(self, proxy: str = "", config=None):
+        self._config = config
         self.client = PixivClient(proxy=proxy)
+        self.client._config = config
 
     def get_feed_modes(self) -> List[FeedMode]:
         return [
@@ -186,9 +188,11 @@ class PixivProvider(BaseSourceProvider):
         delay: float = 0.2,
         stop_check=None,
         progress_cb=None,
+        config=None,
     ) -> Tuple[int, int]:
         illust = dict(illust)
         illust["source"] = self.source_id
+        config = config if config is not None else self._config
         return self.client.download_illust_to_library(
             illust=illust,
             download_dir=download_dir,
@@ -198,6 +202,7 @@ class PixivProvider(BaseSourceProvider):
             delay=delay,
             stop_check=stop_check,
             progress_cb=progress_cb,
+            config=config,
         )
 
     def add_bookmark(self, illust_id: int, restrict: str = "public") -> None:

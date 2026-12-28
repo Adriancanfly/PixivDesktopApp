@@ -16,6 +16,7 @@ from PIL import Image
 from pixivpy3 import AppPixivAPI
 
 import config as _cfg
+import library_service
 
 # Official Pixiv App OAuth constants used by pixivpy3 / mobile clients
 CLIENT_ID = "MOBrBDS8blbauoSck0ZfDbtuzpyT"
@@ -224,6 +225,7 @@ class PixivClient:
 
     def __init__(self, proxy: str = ""):
         self.proxy = proxy.strip()
+        self._config = None
         self.api: Optional[AppPixivAPI] = None
         self.user_id: int = 0
         self.user_name: str = ""
@@ -729,11 +731,25 @@ class PixivClient:
         delay: float = 0.2,
         stop_check=None,
         progress_cb=None,
+        config=None,
     ) -> Tuple[int, int]:
         """Download all pages of an artwork, save into SQLite with Pixiv tags.
         Returns (downloaded_count, skipped_count).
         """
-        illust_id = illust["illust_id"]
+        illust_id = int(illust["illust_id"])
+        config = config if config is not None else self._config
+        links = [{
+            "link_type": "pixiv_illust",
+            "external_id": str(illust_id),
+            "url": f"https://www.pixiv.net/artworks/{illust_id}",
+        }]
+        db.record_work_links("pixiv", illust_id, links)
+        decision = library_service.precheck_exact_duplicate(
+            db, "pixiv", illust, links, config
+        )
+        if decision and decision["action"] == "skip":
+            return 0, 1
+
         # Verify artwork is actually available (not deleted / private / placeholder)
         if is_unavailable_illust(illust):
             resolved, status = self.resolve_downloadable_illust(illust)
@@ -764,7 +780,7 @@ class PixivClient:
         for idx, url in enumerate(urls):
             if stop_check and stop_check():
                 break
-            if skip_existing and db.has_image(illust_id, idx):
+            if skip_existing and db.has_image(illust_id, idx, source="pixiv"):
                 skipped += 1
                 continue
 
@@ -779,8 +795,16 @@ class PixivClient:
                 except Exception:
                     w, h = illust.get("width", 0), illust.get("height", 0)
                 db.upsert_image(
-                    illust_id, idx, str(file_path), url, w, h, file_path.stat().st_size
+                    illust_id, idx, str(file_path), url, w, h, file_path.stat().st_size,
+                    source="pixiv",
                 )
+                result = library_service.register_saved_image(
+                    db, "pixiv", illust_id, idx, str(file_path), config
+                )
+                if not library_service.get_auto_skip(config):
+                    library_service.record_exact_link_pair(
+                        db, "pixiv", illust_id, idx, None, links
+                    )
                 skipped += 1
                 continue
 
@@ -798,9 +822,19 @@ class PixivClient:
                 w, h = illust.get("width", 0), illust.get("height", 0)
 
             db.upsert_image(
-                illust_id, idx, str(file_path), url, w, h, len(data)
+                illust_id, idx, str(file_path), url, w, h, len(data), source="pixiv"
             )
-            downloaded += 1
+            result = library_service.register_saved_image(
+                db, "pixiv", illust_id, idx, str(file_path), config
+            )
+            if not library_service.get_auto_skip(config):
+                library_service.record_exact_link_pair(
+                    db, "pixiv", illust_id, idx, None, links
+                )
+            if result["deleted"]:
+                skipped += 1
+            else:
+                downloaded += 1
 
             if delay > 0 and idx < len(urls) - 1:
                 time.sleep(delay)
