@@ -117,7 +117,7 @@ class MainWindow(FramelessMainWindow):
 
         self.stack = QStackedWidget()
         self.local_page = LocalGalleryWidget(
-            self.db, self.registry.get(self.source_id), self.config
+            self.db, self.registry, self.config
         )
         self.online_page = OnlineBrowserWidget(self.registry, self.db, self.config)
         self.download_page = DownloadManagerWidget(self.registry, self.db, self.config)
@@ -187,16 +187,13 @@ class MainWindow(FramelessMainWindow):
         self.source_id = source_id
         self.config.set("active_source", source_id)
         self.sidebar.refresh_source(source_id)
-        provider = self.registry.get(source_id)
-        self.local_page.set_provider(provider)
         self.download_page.set_source(source_id)
         self.online_page.set_source(source_id)
         self._switch_page(self.stack.currentIndex())
 
-    def _open_artist_online(self, artist_id, artist_name):
-        target_source = self.local_page.source_id
-        if self.source_id != target_source:
-            self._switch_source(target_source)
+    def _open_artist_online(self, source_id, artist_id, artist_name):
+        if self.source_id != source_id:
+            self._switch_source(source_id)
         self._switch_page(1)
         self.online_page._has_auto_loaded = True
         self.online_page.load_artist(artist_id, artist_name)
