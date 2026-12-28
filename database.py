@@ -748,7 +748,7 @@ class Database:
             clauses.append("wl.illust_id != ?")
             params.append(int(exclude_illust_id))
         rows = self._conn().execute(
-            "SELECT DISTINCT wl.source, wl.illust_id, i.artist_id, i.title, "
+            "SELECT DISTINCT wl.source, wl.illust_id, i.artist_id, i.title, i.page_count, "
             "(SELECT im.file_path FROM images im "
             " WHERE im.source=i.source AND im.illust_id=i.illust_id "
             " ORDER BY im.page_index LIMIT 1) AS file_path "
@@ -1139,9 +1139,9 @@ class Database:
                 continue
             row = conn.execute(
                 "SELECT * FROM duplicate_suppressions "
-                "WHERE external_type=? AND external_id=? "
+                "WHERE external_type=? AND external_id=? AND page_index=? "
                 "ORDER BY created_at DESC, id DESC LIMIT 1",
-                (str(link_type), str(external_id)),
+                (str(link_type), str(external_id), int(page_index)),
             ).fetchone()
             if row:
                 return dict(row)

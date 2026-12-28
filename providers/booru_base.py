@@ -291,6 +291,14 @@ class BooruProviderBase(BaseSourceProvider):
             if skip_existing and db.has_image(iid, idx, source=self.source_id):
                 skipped += 1
                 continue
+            if (
+                library_service.get_auto_skip(self._config)
+                and library_service.is_page_suppressed(
+                    db, self.source_id, iid, idx, links=links
+                )
+            ):
+                skipped += 1
+                continue
             ext = Path(urlparse(url).path).suffix.lower() or ".jpg"
             if ext in NON_IMAGE_EXTS:
                 if idx == 0:
@@ -310,7 +318,10 @@ class BooruProviderBase(BaseSourceProvider):
                 result = library_service.register_saved_image(
                     db, self.source_id, iid, idx, str(file_path), self._config
                 )
-                if not library_service.get_auto_skip(self._config):
+                if (
+                    int(illust.get("page_count", 1) or 1) > 1
+                    or not library_service.get_auto_skip(self._config)
+                ):
                     library_service.record_exact_link_pair(
                         db, self.source_id, iid, idx, None, links
                     )
@@ -340,7 +351,10 @@ class BooruProviderBase(BaseSourceProvider):
             result = library_service.register_saved_image(
                 db, self.source_id, iid, idx, str(file_path), self._config
             )
-            if not library_service.get_auto_skip(self._config):
+            if (
+                int(illust.get("page_count", 1) or 1) > 1
+                or not library_service.get_auto_skip(self._config)
+            ):
                 library_service.record_exact_link_pair(
                     db, self.source_id, iid, idx, None, links
                 )

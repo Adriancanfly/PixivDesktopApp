@@ -6,6 +6,7 @@ cause an automatic skip or deletion.
 """
 
 from pathlib import Path
+import os
 import time
 
 from image_utils import HashIndex, compute_image_hashes, hamming_hex
@@ -53,7 +54,9 @@ def record_work_links_for(db, provider, illust) -> list[dict]:
     try:
         links = _normalize_links(provider.get_work_links(illust))
     except Exception:
-        links = []
+        return db.get_work_links(source, illust_id)
+    if not links:
+        return db.get_work_links(source, illust_id)
     db.record_work_links(source, illust_id, links)
     return links
 
@@ -73,6 +76,8 @@ def precheck_exact_duplicate(db, source, illust, links, config) -> dict | None:
         return None
 
     illust_id = int(illust["illust_id"])
+    if int(illust.get("page_count", 1) or 1) > 1:
+        return None
     links = _normalize_links(links)
     suppression = db.find_suppression(source, illust_id, 0, links=links)
     if suppression:
@@ -92,6 +97,18 @@ def precheck_exact_duplicate(db, source, illust, links, config) -> dict | None:
         if not hits:
             continue
         hit = hits[0]
+        hit_detail = None
+        try:
+            hit_detail = db.get_illust_detail(
+                int(hit["illust_id"]), source=hit["source"]
+            )
+        except Exception:
+            pass
+        hit_page_count = hit.get("page_count")
+        if hit_page_count is None and hit_detail:
+            hit_page_count = hit_detail.get("page_count", 1)
+        if int(hit_page_count or 1) > 1:
+            continue
         kept = {
             "source": hit["source"],
             "illust_id": int(hit["illust_id"]),
@@ -206,11 +223,16 @@ def register_saved_image(db, source, illust_id, page_index, file_path, config=No
         db, source, illust_id, page_index, links=links, sha256=image_hash["sha256"]
     ):
         try:
-            Path(file_path).unlink()
+            os.remove(str(file_path))
         except FileNotFoundError:
             pass
         except OSError:
-            pass
+            return {
+                "deleted": False,
+                "delete_failed": True,
+                "hash": image_hash,
+                "matches": [],
+            }
         db.delete_image_row(source, illust_id, page_index)
         return {"deleted": True}
 
@@ -381,6 +403,18 @@ def delete_duplicate_image(
     if links is None:
         links = db.get_work_links(source, illust_id)
 
+    deleted_files = []
+    if image_row and image_row.get("file_path"):
+        file_path = str(image_row["file_path"])
+        try:
+            os.remove(file_path)
+            deleted_files.append(file_path)
+        except FileNotFoundError:
+            # Already absent is a successful final state, but it is not a
+            # path deleted by this call and is therefore not returned.
+            pass
+        except OSError:
+            return deleted_files
     db.record_suppression(
         source,
         illust_id,
@@ -391,17 +425,6 @@ def delete_duplicate_image(
         phash=(hash_row or {}).get("phash", ""),
         links=links,
     )
-
-    deleted_files = []
-    if image_row and image_row.get("file_path"):
-        file_path = str(image_row["file_path"])
-        deleted_files.append(file_path)
-        try:
-            Path(file_path).unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
     db.delete_image_row(source, illust_id, page_index)
     db.delete_work_if_empty(source, illust_id)
 
