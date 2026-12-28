@@ -111,6 +111,17 @@ class SettingsDialog(GlassDialog):
         self.skip_cb.setChecked(bool(self.config.get("skip_existing", True)))
         form.addRow("", self.skip_cb)
 
+        self.auto_skip_dupes_cb = QCheckBox(
+            "下载时自动跳过精确重复（同作品 ID / 已删除记录 / 字节完全一致）"
+        )
+        self.auto_skip_dupes_cb.setChecked(
+            bool(self.config.get("auto_skip_exact_duplicates", True))
+        )
+        self.auto_skip_dupes_cb.setToolTip(
+            "感知哈希相似永远不会自动跳过，只会在本地查重页提示。"
+        )
+        form.addRow("", self.auto_skip_dupes_cb)
+
         self.sidecar_cb = QCheckBox("同时保存同名 .json 标签元数据文件")
         self.sidecar_cb.setChecked(bool(self.config.get("write_sidecar_json", True)))
         form.addRow("", self.sidecar_cb)
@@ -339,6 +350,11 @@ class SettingsDialog(GlassDialog):
         self.config.set("show_r18", self.show_r18_cb.isChecked(), auto_save=False)
         self.config.set("include_r18", self.r18_cb.isChecked(), auto_save=False)
         self.config.set("skip_existing", self.skip_cb.isChecked(), auto_save=False)
+        self.config.set(
+            "auto_skip_exact_duplicates",
+            self.auto_skip_dupes_cb.isChecked(),
+            auto_save=False,
+        )
         self.config.set("write_sidecar_json", self.sidecar_cb.isChecked(), auto_save=False)
         self.config.set("max_pages_per_artist", self.max_pages_spin.value(), auto_save=False)
         self.config.set("request_delay_sec", self.req_delay_spin.value(), auto_save=False)
