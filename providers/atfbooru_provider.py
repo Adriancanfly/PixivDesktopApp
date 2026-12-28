@@ -1,4 +1,5 @@
 import hashlib
+import html as html_lib
 import re
 import threading
 import time
@@ -32,6 +33,19 @@ def _html_hidden_value(html: str, name: str) -> str:
     return ""
 
 
+def _parse_current_user(html: str):
+    """Parse Danbooru's <body data-current-user-id/name> attributes."""
+    uid, name = 0, ""
+    text = html or ""
+    m = re.search(r'data-current-user-id="(\d+)"', text)
+    if m:
+        uid = int(m.group(1))
+    m = re.search(r'data-current-user-name="([^"]*)"', text)
+    if m:
+        name = html_lib.unescape(m.group(1)).strip()
+    return uid, name
+
+
 class ATFBooruProvider(BooruProviderBase):
     """booru.allthefallen.moe (Danbooru-based ATFBooru).
 
@@ -53,14 +67,52 @@ class ATFBooruProvider(BooruProviderBase):
 
     supports_anonymous_browse = True
     supports_bookmarks = False
-    supports_follow = False
+    supports_follow = True
+    supports_following_list = True
     supports_artist_page = True
     supports_tag_update = False
+    supports_tag_blacklist = True
+    follow_requires_login = False
+    LIST_PAGE_SIZE = 24
 
     def __init__(self, proxy: str = "", config=None):
         self._verified = False
         self._verify_lock = threading.Lock()
+        self._user_id = 0
+        self._profile_checked = False
+        self._followed = []
+        self._blacklist = []
+        self._blacklist_loaded = False
+        self._blacklist_synced_from_site = False
         super().__init__(proxy=proxy, config=config)
+        self._load_local_state()
+
+    def _load_local_state(self):
+        if self._account is None:
+            return
+        try:
+            self._user_id = int(self._account.get("user_id", 0) or 0)
+            raw_follows = self._account.get("followed_artists", []) or []
+            for a in raw_follows if isinstance(raw_follows, list) else []:
+                try:
+                    aid = int(a.get("artist_id") or 0)
+                    tag = (a.get("tag") or "").strip().lower()
+                    if aid and tag:
+                        self._followed.append({
+                            "artist_id": aid, "tag": tag,
+                            "name": a.get("name") or tag.replace("_", " "),
+                        })
+                        self._artist_tags[aid] = tag
+                except Exception:
+                    continue
+            raw_black = self._account.get("blacklisted_tags", None)
+            if raw_black is not None:
+                if isinstance(raw_black, str):
+                    raw_black = raw_black.splitlines()
+                self._blacklist = [str(x).strip() for x in raw_black if str(x).strip()]
+                self._blacklist_loaded = True
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ anti-bot PoW
     def _has_antibot_cookie(self) -> bool:
@@ -180,31 +232,259 @@ class ATFBooruProvider(BooruProviderBase):
         page = resp.text or ""
         if 'name="session[password]"' in page and "/session/logout" not in page:
             raise ProviderError("登录失败：用户名或密码错误，或站点要求额外验证")
-        uid = 0
-        try:
-            users = self._get_json("/users.json", {"search[name]": username, "limit": 5})
-            for u in users or []:
-                if (u.get("name") or "").lower() == username.lower():
-                    uid = int(u.get("id") or 0)
-                    break
-        except Exception:
-            pass
-        self._user_name = username
+        uid, actual_name = _parse_current_user(page)
+        if not actual_name:
+            try:
+                home = self._session.get(base + "/", timeout=30)
+                home = self._maybe_recover_response(home, base + "/")
+                uid, actual_name = _parse_current_user(home.text or "")
+            except Exception:
+                pass
+        actual_name = actual_name or username
+        self._user_name = actual_name
+        self._user_id = uid
         self._logged_in = True
+        self._profile_checked = bool(actual_name and uid)
         info = {
-            "user_name": username, "user_account": username,
+            "user_name": actual_name, "user_account": actual_name,
             "user_id": uid, "logged_in": True, "cookies": self.export_cookies(),
         }
         if self._account is not None:
             for key, value in info.items():
                 self._account.set(key, value, auto_save=False)
             self._account.set("cookies", info["cookies"], auto_save=True)
+        try:
+            self.fetch_site_blacklist()
+        except Exception:
+            pass
         return info
+
+    # ------------------------------------------------------------ account profile
+    def _ensure_user_profile(self) -> bool:
+        """Refresh real username / user id from the logged-in page.
+
+        Users may log in with their e-mail address, while favorites search
+        (``ordfav:<name>``) requires the actual account username.
+        """
+        if not self.is_logged_in:
+            return False
+        if self._profile_checked and self._user_id > 0 and "@" not in self._user_name:
+            return True
+        text = ""
+        try:
+            resp = self._get(self.base_url.rstrip("/") + "/", timeout=30)
+            if resp.status_code == 200:
+                text = resp.text or ""
+        except Exception:
+            text = ""
+        uid, uname = _parse_current_user(text)
+        if uid and uname:
+            changed = (self._user_name != uname or self._user_id != uid)
+            self._user_name = uname
+            self._user_id = uid
+            self._profile_checked = True
+            if self._account is not None and changed:
+                for key, value in (
+                    ("user_name", uname), ("user_account", uname),
+                    ("user_id", uid), ("logged_in", True),
+                ):
+                    self._account.set(key, value, auto_save=False)
+                self._account.set("logged_in", True, auto_save=True)
+            return True
+        if 'name="session[password]"' in text and "data-current-user-id" not in text:
+            self._logged_in = False
+            if self._account is not None:
+                self._account.set("logged_in", False, auto_save=True)
+            return False
+        return self.is_logged_in
+
+    # ------------------------------------------------------------ site blacklist
+    @staticmethod
+    def _clean_tag_lines(tags):
+        out, seen = [], set()
+        for item in tags or []:
+            for line in str(item).splitlines():
+                tag = line.strip()
+                if tag and tag.lower() not in seen:
+                    seen.add(tag.lower())
+                    out.append(tag)
+        return out
+
+    def get_blacklist_tags(self):
+        return list(self._blacklist)
+
+    def set_blacklist_tags(self, tags):
+        clean = self._clean_tag_lines(tags)
+        self._blacklist = clean
+        self._blacklist_loaded = True
+        if self._account is not None:
+            self._account.set("blacklisted_tags", clean, auto_save=True)
+
+    def _parse_settings_form(self, text: str):
+        m = re.search(
+            r'<form[^>]*class="[^"]*edit_user[^"]*"[^>]*action="(/users/\d+)"[^>]*>(.*?)</form>',
+            text or "", re.S,
+        )
+        if not m:
+            raise ProviderError("无法解析站点设置页表单（登录状态可能已失效）")
+        action, form_html = m.group(1), m.group(2)
+        tok = ""
+        tm = re.search(r'name="authenticity_token"[^>]*value="([^"]+)"', form_html)
+        if tm:
+            tok = tm.group(1)
+        if not tok:
+            for tag in re.findall(r"<input[^>]*>", form_html):
+                if 'name="authenticity_token"' in tag:
+                    vm = re.search(r'value="([^"]+)"', tag)
+                    if vm:
+                        tok = vm.group(1)
+                        break
+        if not tok:
+            raise ProviderError("无法解析站点设置页 CSRF Token")
+        ta = re.search(
+            r'<textarea[^>]*name="user\[blacklisted_tags\]"[^>]*>(.*?)</textarea>',
+            form_html, re.S,
+        )
+        raw = html_lib.unescape(ta.group(1)) if ta else ""
+        tags = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        return action, tok, tags
+
+    def fetch_site_blacklist(self):
+        self._ensure_user_profile()
+        if not self.is_logged_in:
+            raise ProviderError("请先登录 ATFBooru 账号后再同步黑名单")
+        base = self.base_url.rstrip("/")
+        resp = self._get(base + "/settings", timeout=30)
+        if resp.status_code != 200:
+            raise ProviderError(f"获取站点设置失败：HTTP {resp.status_code}")
+        try:
+            _action, _tok, tags = self._parse_settings_form(resp.text or "")
+        except ProviderError:
+            raise ProviderError("登录状态已失效，请重新登录 ATFBooru 账号")
+        self.set_blacklist_tags(tags)
+        self._blacklist_synced_from_site = True
+        return list(self._blacklist)
+
+    def update_site_blacklist(self, tags):
+        clean = self._clean_tag_lines(tags)
+        self._ensure_user_profile()
+        if not self.is_logged_in:
+            self.set_blacklist_tags(clean)
+            raise ProviderError("请先登录 ATFBooru 账号后再同步到站点（已保存到本地）")
+        base = self.base_url.rstrip("/")
+        resp = self._get(base + "/settings", timeout=30)
+        if resp.status_code != 200:
+            raise ProviderError(f"获取站点设置失败：HTTP {resp.status_code}")
+        try:
+            action, token, _current = self._parse_settings_form(resp.text or "")
+        except ProviderError:
+            raise ProviderError("登录状态已失效，请重新登录 ATFBooru 账号")
+        data = {
+            "_method": "patch",
+            "authenticity_token": token,
+            "user[blacklisted_tags]": "\n".join(clean),
+        }
+        rr = self._session.post(
+            base + action, data=data, timeout=30,
+            headers={"Referer": base + "/settings", "Origin": base},
+        )
+        if rr.status_code not in (200, 302, 303):
+            raise ProviderError(f"同步黑名单失败：HTTP {rr.status_code}")
+        verify = self._get(base + "/settings", timeout=30)
+        if verify.status_code != 200:
+            raise ProviderError("同步后校验失败，请稍后重试")
+        try:
+            _a, _t, site_tags = self._parse_settings_form(verify.text or "")
+        except ProviderError:
+            raise ProviderError("同步后校验失败，请稍后重试")
+        if {t.lower() for t in site_tags} != {t.lower() for t in clean}:
+            raise ProviderError("站点未接受黑名单更新，请检查标签内容后重试")
+        self.set_blacklist_tags(site_tags)
+        self._blacklist_synced_from_site = True
+        return list(site_tags)
+
+    def _ensure_blacklist_loaded(self):
+        if self._blacklist_loaded:
+            return
+        self._load_local_state()
+        if self._blacklist_loaded:
+            return
+        # Existing logged-in accounts (before blacklist sync existed): pull once.
+        if self.is_logged_in:
+            self._blacklist_synced_from_site = True
+            try:
+                self.fetch_site_blacklist()
+                return
+            except Exception:
+                pass
+        self._blacklist_loaded = True
+
+    # ------------------------------------------------------------ local follows
+    def get_followed_artists(self):
+        return [
+            {
+                "artist_id": int(a["artist_id"]),
+                "tag": a["tag"],
+                "name": a.get("name") or a["tag"].replace("_", " "),
+            }
+            for a in self._followed
+        ]
+
+    def _save_followed(self):
+        if self._account is not None:
+            self._account.set(
+                "followed_artists", [dict(a) for a in self._followed], auto_save=True
+            )
+
+    def is_artist_followed_local(self, artist_id) -> bool:
+        aid = int(artist_id or 0)
+        return any(int(a["artist_id"]) == aid for a in self._followed)
+
+    def follow_artist(self, artist_id, restrict: str = "public") -> None:
+        aid = int(artist_id or 0)
+        tag = self._artist_tags.get(aid, "")
+        if not tag:
+            raise ProviderError("无法确定该画师的标签，请先打开作品详情后再关注")
+        if not self.is_artist_followed_local(aid):
+            self._followed.append({
+                "artist_id": aid, "tag": tag, "name": tag.replace("_", " "),
+            })
+            self._save_followed()
+
+    def unfollow_artist(self, artist_id) -> None:
+        aid = int(artist_id or 0)
+        remaining = [a for a in self._followed if int(a["artist_id"]) != aid]
+        if len(remaining) != len(self._followed):
+            self._followed = remaining
+            self._save_followed()
+
+    def get_all_following_artists(self, include_private: bool = True, delay: float = 0.35):
+        return [
+            {
+                "artist_id": int(a["artist_id"]),
+                "name": a.get("name") or a["tag"].replace("_", " "),
+                "account": a["tag"],
+                "avatar_url": "",
+            }
+            for a in self._followed
+        ]
+
+    def fetch_following_artists_page(self, restrict: str = "public", next_qs=None):
+        artists = self.get_all_following_artists()
+        offset = int((next_qs or {}).get("offset", 0) or 0)
+        page = artists[offset:offset + self.LIST_PAGE_SIZE]
+        next_cursor = (
+            {"offset": offset + self.LIST_PAGE_SIZE}
+            if offset + self.LIST_PAGE_SIZE < len(artists) else None
+        )
+        return page, next_cursor
 
     # ------------------------------------------------------------ feed / mapping
     def get_feed_modes(self):
         return [
             FeedMode("latest", "最新作品"),
+            FeedMode("following", "关注画师新作"),
+            FeedMode("following_artists", "关注画师列表"),
             FeedMode("popular", "高分作品"),
             FeedMode("favorites", "我的收藏", requires_login=True),
         ]
@@ -262,7 +542,8 @@ class ATFBooruProvider(BooruProviderBase):
             "tags": tags, "thumb_url": preview, "large_url": large_url,
             "original_urls": [file_url] if file_url else [],
             "is_bookmarked": bool(post.get("is_favorited", False)),
-            "artist_is_followed": False, "artist_avatar_url": "",
+            "artist_is_followed": self.is_artist_followed_local(artist_id),
+            "artist_avatar_url": "",
         }
 
     def fetch_online_feed(self, mode="latest", keyword="", ranking_mode="",
@@ -270,14 +551,29 @@ class ATFBooruProvider(BooruProviderBase):
                           next_qs=None):
         page = int((next_qs or {}).get("page", 1) or 1)
         kw = (keyword or "").strip()
+        self._ensure_blacklist_loaded()
+        blacklist = [t.lower() for t in self._clean_tag_lines(self._blacklist)]
+        blackset = set(blacklist)
         parts = []
         if mode == "artist":
             tag = self.resolve_artist_tag(artist_id, artist_name)
             if not tag:
                 return [], None
+            if int(artist_id or 0):
+                self._artist_tags[int(artist_id)] = tag
             parts.append(tag)
+        elif mode == "following":
+            tags_list = [a["tag"] for a in self.get_followed_artists() if a.get("tag")]
+            if not tags_list:
+                return [], None
+            if len(tags_list) == 1:
+                parts.append(tags_list[0])
+            else:
+                parts.extend("~" + t for t in tags_list)
+            if kw:
+                parts.append(kw)
         elif mode == "favorites":
-            if not self.is_logged_in or not self._user_name:
+            if not self._ensure_user_profile():
                 raise ProviderError("请先登录 ATFBooru 账号后查看收藏")
             parts.append(f"ordfav:{self._user_name}")
             if kw:
@@ -288,6 +584,9 @@ class ATFBooruProvider(BooruProviderBase):
                 parts.append(kw)
         elif kw:
             parts.append(kw)
+        for tag in blacklist:
+            if not tag.startswith("-") and ":" not in tag:
+                parts.append("-" + tag)
         params = {"limit": self.PAGE_LIMIT, "page": page}
         tags = " ".join(parts).strip()
         if tags:
@@ -297,6 +596,10 @@ class ATFBooruProvider(BooruProviderBase):
             raise ProviderError("ATFBooru 返回了意外的作品列表格式")
         items = []
         for post in data:
+            if blackset:
+                post_tags = {t.lower() for t in (post.get("tag_string") or "").split()}
+                if post_tags & blackset:
+                    continue
             work = self._post_to_work(post)
             if work:
                 items.append(work)

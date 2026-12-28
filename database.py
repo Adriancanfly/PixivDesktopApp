@@ -552,10 +552,13 @@ class Database:
 
     def set_artist_followed(self, artist_id, is_followed, source=DEFAULT_SOURCE):
         source = self._norm_source(source)
+        now = datetime.now().isoformat(timespec="seconds")
         conn = self._conn()
         conn.execute(
-            "UPDATE artists SET is_followed=? WHERE source=? AND artist_id=?",
-            (1 if is_followed else 0, source, int(artist_id)),
+            "INSERT INTO artists (source, artist_id, name, account, is_followed, updated_at) "
+            "VALUES (?, ?, '', '', ?, ?) "
+            "ON CONFLICT(source, artist_id) DO UPDATE SET is_followed=excluded.is_followed",
+            (source, int(artist_id), 1 if is_followed else 0, now),
         )
         conn.commit()
 

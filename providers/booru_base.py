@@ -235,6 +235,13 @@ class BooruProviderBase(BaseSourceProvider):
             self._artist_tags[aid] = tag
         return aid
 
+    def register_artist(self, artist_id: int, artist_name: str = "", artist_account: str = ""):
+        tag = (artist_account or "").strip().lower().replace(" ", "_")
+        if not tag and artist_name:
+            tag = artist_name.strip().lower().replace(" ", "_")
+        if tag and int(artist_id or 0):
+            self._artist_tags[int(artist_id)] = tag
+
     def resolve_artist_tag(self, artist_id, artist_name: str = "") -> str:
         tag = self._artist_tags.get(int(artist_id or 0), "")
         if not tag and artist_name:

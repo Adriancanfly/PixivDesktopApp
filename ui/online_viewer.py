@@ -218,6 +218,14 @@ class OnlineImageViewerDialog(GlassDialog):
         self.config = config
         self.illust_id = illust["illust_id"]
         self.artist_id = illust["artist_id"]
+        if provider is not None and hasattr(provider, "register_artist"):
+            try:
+                provider.register_artist(
+                    self.artist_id, illust.get("artist_name", ""),
+                    illust.get("artist_account", ""),
+                )
+            except Exception:
+                pass
         self.is_bookmarked = bool(illust.get("is_bookmarked", False))
         self.is_followed = bool(
             illust.get("artist_is_followed", False)
@@ -486,7 +494,10 @@ class OnlineImageViewerDialog(GlassDialog):
     def _toggle_follow(self):
         if not self.provider or not getattr(self.provider, "supports_follow", False):
             return
-        if not self.provider or not self.provider.is_logged_in:
+        if (
+            getattr(self.provider, "follow_requires_login", True)
+            and not self.provider.is_logged_in
+        ):
             info(self, "需要登录", "请先登录当前站点后再关注画师。")
             return
         self.follow_btn.setEnabled(False)

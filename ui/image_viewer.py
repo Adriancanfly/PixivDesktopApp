@@ -49,6 +49,14 @@ class ImageViewerDialog(GlassDialog):
         )
         self.illust_id = illust_detail["illust_id"]
         self.artist_id = illust_detail["artist_id"]
+        if client is not None and hasattr(client, "register_artist"):
+            try:
+                client.register_artist(
+                    self.artist_id, illust_detail.get("artist_name", ""),
+                    illust_detail.get("artist_account", ""),
+                )
+            except Exception:
+                pass
         self.is_bookmarked = bool(illust_detail.get("is_bookmarked", False))
         self.is_followed = bool(
             illust_detail.get("artist_is_followed", False)
@@ -267,7 +275,10 @@ class ImageViewerDialog(GlassDialog):
     def _toggle_follow(self):
         if not self.client or not getattr(self.client, "supports_follow", False):
             return
-        if not self.client.is_logged_in:
+        if (
+            getattr(self.client, "follow_requires_login", True)
+            and not self.client.is_logged_in
+        ):
             info(self, "需要登录", "请先登录当前站点账号后再关注画师。")
             return
         self.follow_btn.setEnabled(False)

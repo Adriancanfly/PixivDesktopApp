@@ -426,6 +426,14 @@ class OnlineBrowserWidget(QWidget):
         self.tag_picker_btn.toggled.connect(self._toggle_tag_panel)
         nav_bar.addWidget(self.tag_picker_btn)
 
+        self.blacklist_btn = QPushButton("黑名单")
+        self.blacklist_btn.setObjectName("pillToolBtn")
+        self.blacklist_btn.setCursor(Qt.PointingHandCursor)
+        self.blacklist_btn.setToolTip("站点标签黑名单：与网站同步并自动排除包含这些标签的作品")
+        self.blacklist_btn.clicked.connect(self._open_blacklist_dialog)
+        self.blacklist_btn.setVisible(False)
+        nav_bar.addWidget(self.blacklist_btn)
+
         self.go_btn = QPushButton("刷新")
         self.go_btn.clicked.connect(lambda: self.load_feed(reset=True))
         nav_bar.addWidget(self.go_btn)
@@ -779,6 +787,36 @@ class OnlineBrowserWidget(QWidget):
         )
         self.more_tags_btn.setText("收起" if self._show_all_fav_tags else "更多")
 
+    def _refresh_blacklist_button(self):
+        provider = self.active_provider
+        supported = bool(
+            provider and getattr(provider, "supports_tag_blacklist", False)
+        )
+        self.blacklist_btn.setVisible(supported)
+        if not supported:
+            return
+        try:
+            count = len(provider.get_blacklist_tags())
+        except Exception:
+            count = 0
+        self.blacklist_btn.setText(f"黑名单 {count}" if count else "黑名单")
+
+    def _open_blacklist_dialog(self):
+        provider = self.active_provider
+        if not provider or not getattr(provider, "supports_tag_blacklist", False):
+            return
+        from ui.blacklist_dialog import BlacklistDialog
+        dlg = BlacklistDialog(provider, self)
+        dlg.saved.connect(self._on_blacklist_saved)
+        dlg.exec()
+
+    def _on_blacklist_saved(self, tags):
+        self._refresh_blacklist_button()
+        self.status_changed.emit(f"标签黑名单已更新（{len(tags)} 个标签）")
+        if self._provider_ready(self.active_provider) and self.current_mode != "following_artists":
+            self._has_auto_loaded = True
+            self.load_feed(reset=True)
+
     def eventFilter(self, watched, event):
         et = event.type()
         if et == QEvent.KeyPress and event.key() == Qt.Key_Escape:
@@ -972,6 +1010,7 @@ class OnlineBrowserWidget(QWidget):
 
     def _render_page_cards(self, reset_scroll: bool = False):
         provider = self.active_provider
+        self._refresh_blacklist_button()
         inc_tokens = _split_tag_tokens(self.include_filter_edit.text())
         exc_tokens = _split_tag_tokens(self.exclude_filter_edit.text())
         filtered = [it for it in self.items if self._matches_tag_filter(it, inc_tokens, exc_tokens)]
@@ -1108,6 +1147,7 @@ class OnlineBrowserWidget(QWidget):
 
     def _update_artist_header(self, fallback_avatar_url: str = ""):
         provider = self.active_provider
+        self._refresh_blacklist_button()
         is_artist = self.current_mode == "artist" and bool(self.current_artist_id)
         self.artist_header.setVisible(is_artist)
         allow_filters = self.current_mode != "following_artists"
@@ -1668,9 +1708,11 @@ class OnlineBrowserWidget(QWidget):
         if (
             not provider
             or not getattr(provider, "supports_follow", False)
-            or not provider.is_logged_in
             or not self.current_artist_id
         ):
+            return
+        if getattr(provider, "follow_requires_login", True) and not provider.is_logged_in:
+            info(self, "需要登录", "请先登录当前站点账号后再关注画师。")
             return
         self.artist_follow_btn.setEnabled(False)
         target = not self._current_artist_followed

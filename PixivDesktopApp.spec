@@ -24,6 +24,7 @@ hiddenimports = [
     "PIL.ImageDraw",
     "PySide6.QtSvg",
     "ui.booru_login_dialog",
+    "ui.blacklist_dialog",
     "ui.login_dialog",
     "providers.atfbooru_provider",
     "providers.booru_base",

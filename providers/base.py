@@ -112,6 +112,8 @@ class BaseSourceProvider(ABC):
     supports_placeholder_repair: bool = False
     supports_artist_page: bool = False
     supports_tag_update: bool = False
+    supports_tag_blacklist: bool = False
+    follow_requires_login: bool = True
 
     # ---- Feed mode declaration -------------------------------------------
     def get_feed_modes(self) -> List[FeedMode]:
@@ -149,6 +151,10 @@ class BaseSourceProvider(ABC):
 
     def artist_url(self, artist_id: int) -> str:
         return ""
+
+    def register_artist(self, artist_id: int, artist_name: str = "", artist_account: str = ""):
+        """Optional hook to teach providers how a synthetic artist ID maps to a site tag."""
+        return None
 
     def get_preview_url(self, illust: dict, page_index: int) -> str:
         """Return the preferred URL used for on-line preview of one page."""
@@ -266,6 +272,15 @@ class BaseSourceProvider(ABC):
     ) -> dict:
         raise UnsupportedCapabilityError(
             f"{self.display_name or self.source_id} 不支持同步线上收藏标签"
+        )
+
+    # ---- Site tag blacklist (optional) ------------------------------------
+    def get_blacklist_tags(self) -> List[str]:
+        return []
+
+    def set_blacklist_tags(self, tags: List[str]) -> None:
+        raise UnsupportedCapabilityError(
+            f"{self.display_name or self.source_id} 不支持标签黑名单"
         )
 
     # ---- Media caches (optional; providers may override with shared helpers)
