@@ -96,8 +96,8 @@ QToolTip {{
 #windowTitleBar {{ background: transparent; }}
 #windowCaption {{ color: {T}; font-size: 12px; font-weight: 600; }}
 #windowVersion {{
-    color: {T3}; font-size: 10px; font-weight: 600;
-    background: rgba(255, 255, 255, 16); border: 1px solid {border_soft};
+    color: #EEF1F8; font-size: 10px; font-weight: 700;
+    background: rgba(16, 20, 32, 96); border: 1px solid rgba(255, 255, 255, 52);
     border-radius: 8px; padding: 2px 8px;
 }}
 QToolButton#windowControl, QToolButton#windowClose {{
@@ -142,7 +142,7 @@ QFrame#sidebar {{
     border-radius: 22px;
 }}
 #brandLabel {{ color: {T}; font-size: 21px; font-weight: 800; }}
-#brandSub {{ color: {T3}; font-size: 10px; font-weight: 700; }}
+#brandSub {{ color: #C9CEDF; font-size: 10px; font-weight: 700; }}
 #brandMark {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
         stop:0 #4DB2FF, stop:0.45 #0A84FF, stop:1 #BF5AF2);
@@ -150,7 +150,7 @@ QFrame#sidebar {{
     border-radius: 13px;
 }}
 #sideCaption {{
-    color: {T3}; font-size: 10px; font-weight: 700; letter-spacing: 1.4px; padding-left: 6px;
+    color: #C6CBDB; font-size: 10px; font-weight: 700; letter-spacing: 1.4px; padding-left: 6px;
 }}
 #sideDivider {{ background: {border_soft}; max-height: 1px; min-height: 1px; border: none; }}
 QPushButton#navBtn, QToolButton#sideAction {{
@@ -281,6 +281,28 @@ QPushButton[variant="blue"]:checked, QPushButton[variant="green"]:checked {{
     background: rgba(10, 132, 255, 84); color: #FFFFFF; border-color: rgba(150, 210, 255, 165);
 }}
 QPushButton#circleIconButton {{ border-radius: 13px; padding: 0; font-size: 13px; font-weight: 700; }}
+QPushButton#pillToolBtn {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 34), stop:1 rgba(255, 255, 255, 14));
+    color: {T}; border: 1px solid rgba(255, 255, 255, 44);
+    border-radius: 16px; padding: 6px 13px; font-size: 12px; font-weight: 600;
+}}
+QPushButton#pillToolBtn:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 58), stop:1 rgba(255, 255, 255, 26));
+    border-color: rgba(255, 255, 255, 78);
+}}
+QPushButton#pillToolBtn:checked {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(100, 180, 255, 150), stop:1 rgba(10, 132, 255, 96));
+    border-color: rgba(170, 220, 255, 160); color: #FFFFFF;
+}}
+QFrame#onlinePopup QLineEdit {{
+    padding: 5px 10px; font-size: 12px; border-radius: 10px;
+}}
+QFrame#onlinePopup QPushButton[size="small"] {{
+    padding: 4px 9px; font-size: 11px; border-radius: 9px;
+}}
 QPushButton[variant="tag"] {{
     background: rgba(255, 255, 255, 16); color: {T2}; text-align: left;
     border: 1px solid {border_soft}; border-radius: 10px; padding: 5px 10px;
@@ -442,8 +464,8 @@ QFrame#headerCard {{
 }}
 
 /* ---- Hero header ---- */
-QLabel#pageTitle {{ color: {T}; font-size: 30px; font-weight: 800; }}
-QLabel#pageSubtitle {{ color: {T3}; font-size: 13px; font-weight: 500; }}
+QLabel#pageTitle {{ color: {T}; font-size: 26px; font-weight: 800; }}
+QLabel#pageSubtitle {{ color: #E0E4F0; font-size: 13px; font-weight: 500; }}
 QLabel#headerChip {{
     color: #D8ECFF; font-size: 11px; font-weight: 700;
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -458,9 +480,10 @@ QLabel[role="title"] {{ color: {T}; font-size: 18px; font-weight: 700; }}
 QLabel[role="section"] {{ color: {T}; font-size: 14px; font-weight: 700; }}
 QLabel[role="cardTitle"] {{ color: {T}; font-size: 13px; font-weight: 600; }}
 QLabel[role="body"] {{ color: {T2}; font-size: 13px; }}
-QLabel[role="muted"] {{ color: {T3}; font-size: 12px; }}
-QLabel[role="hint"] {{ color: {T3}; font-size: 11px; }}
+QLabel[role="muted"] {{ color: {T2}; font-size: 12px; }}
+QLabel[role="hint"] {{ color: #C3C8D9; font-size: 11px; }}
 QLabel[role="caption"] {{ color: {T2}; font-size: 11px; font-weight: 500; }}
+QLabel#pageHint {{ color: #D6DBE8; font-size: 12px; font-weight: 500; }}
 QLabel[role="accent"] {{ color: #8FD8FF; font-size: 12px; font-weight: 600; }}
 QLabel[role="success"] {{ color: #7CE8A4; font-size: 13px; font-weight: 600; }}
 QLabel[role="danger"] {{ color: #FF9A93; font-size: 12px; font-weight: 600; }}

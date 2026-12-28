@@ -5,9 +5,10 @@ import webbrowser
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -25,6 +26,7 @@ from ui import theme
 from ui.artwork_label import ArtworkLabel
 from ui.dialogs import error, info
 from ui.liquid_glass import LiquidGlassPanel
+from ui.music_icons import music_icon
 from ui.online_viewer import OnlineImageViewerDialog
 from workers import (
     ArtistAvatarWorker,
@@ -341,11 +343,15 @@ class OnlineBrowserWidget(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
 
-        # Row 1: Navigation bar (Back + Site + Browse Mode + Ranking + Refresh)
-        nav_bar = QHBoxLayout()
+        # Single compact toolbar row: mode + rank + small search / tag buttons.
+        toolbar_panel = LiquidGlassPanel(
+            self, radius=20, tone="toolbar", blur=18, object_name="onlineToolbar"
+        )
+        nav_bar = QHBoxLayout(toolbar_panel)
+        nav_bar.setContentsMargins(14, 10, 14, 10)
         nav_bar.setSpacing(8)
 
-        self.back_btn = QPushButton("← 返回上一级")
+        self.back_btn = QPushButton("← 返回")
         self.back_btn.setVisible(False)
         self.back_btn.clicked.connect(self._go_back)
         nav_bar.addWidget(self.back_btn)
@@ -363,6 +369,7 @@ class OnlineBrowserWidget(QWidget):
         self.mode_combo.addItem("关注画师列表", "following_artists")
         self.mode_combo.addItem("每日排行榜", "ranking")
         self.mode_combo.addItem("为你推荐", "recommended")
+        self.mode_combo.setMinimumWidth(132)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         nav_bar.addWidget(self.mode_combo)
 
@@ -372,125 +379,164 @@ class OnlineBrowserWidget(QWidget):
         self.rank_combo.addItem("月榜", "month")
         self.rank_combo.addItem("R-18 日榜", "day_r18")
         self.rank_combo.setVisible(False)
+        self.rank_combo.setMinimumWidth(92)
         self.rank_combo.currentIndexChanged.connect(lambda: self._auto_refresh_if_ready())
         nav_bar.addWidget(self.rank_combo)
 
         nav_bar.addStretch()
+
+        # Compact pill buttons that open small floating glass popovers.
+        self.search_toggle_btn = QPushButton("搜索")
+        self.search_toggle_btn.setObjectName("pillToolBtn")
+        self.search_toggle_btn.setCheckable(True)
+        self.search_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.search_toggle_btn.setIcon(music_icon("search", "#EEF2FB"))
+        self.search_toggle_btn.setIconSize(QSize(15, 15))
+        self.search_toggle_btn.setToolTip("搜索标签、关键词或画师")
+        self.search_toggle_btn.toggled.connect(self._toggle_search_popup)
+        nav_bar.addWidget(self.search_toggle_btn)
+
+        self.tag_picker_btn = QPushButton("标签")
+        self.tag_picker_btn.setObjectName("pillToolBtn")
+        self.tag_picker_btn.setCheckable(True)
+        self.tag_picker_btn.setCursor(Qt.PointingHandCursor)
+        self.tag_picker_btn.setIcon(music_icon("tag", "#EEF2FB"))
+        self.tag_picker_btn.setIconSize(QSize(15, 15))
+        self.tag_picker_btn.setToolTip("标签过滤与收藏常用标签")
+        self.tag_picker_btn.toggled.connect(self._toggle_tag_panel)
+        nav_bar.addWidget(self.tag_picker_btn)
+
         self.go_btn = QPushButton("刷新")
         self.go_btn.clicked.connect(lambda: self.load_feed(reset=True))
         nav_bar.addWidget(self.go_btn)
+        root.addWidget(toolbar_panel)
 
-        # Row 2: Independent Tag / Keyword Search bar
-        search_bar = QHBoxLayout()
-        search_bar.setSpacing(8)
-
+        # ---- Floating search popover (hidden until the small button is clicked)
+        self.search_popup = LiquidGlassPanel(
+            self, radius=18, tone="panel", blur=18, object_name="onlinePopup"
+        )
+        self.search_popup.setFixedWidth(372)
+        sp_layout = QHBoxLayout(self.search_popup)
+        sp_layout.setContentsMargins(12, 10, 12, 10)
+        sp_layout.setSpacing(8)
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("searchField")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setPlaceholderText("搜索标签或关键词，按回车搜索")
+        self.search_edit.setPlaceholderText("搜索标签、关键词或画师…")
         self.search_edit.returnPressed.connect(self._do_search)
-        search_bar.addWidget(self.search_edit, 1)
-
+        sp_layout.addWidget(self.search_edit, 1)
         self.search_btn = QPushButton("搜索")
         self.search_btn.setObjectName("primaryBtn")
+        self.search_btn.setProperty("size", "small")
+        self.search_btn.setCursor(Qt.PointingHandCursor)
         self.search_btn.clicked.connect(self._do_search)
-        search_bar.addWidget(self.search_btn)
+        sp_layout.addWidget(self.search_btn)
+        self.search_popup.hide()
 
-        self.tag_picker_btn = QPushButton("收藏常用标签 ▾")
-        self.tag_picker_btn.setCheckable(True)
-        self.tag_picker_btn.toggled.connect(self._toggle_tag_panel)
-        search_bar.addWidget(self.tag_picker_btn)
-
-        toolbar_panel = LiquidGlassPanel(
-            self, radius=20, tone="toolbar", blur=18, object_name="onlineToolbar"
+        # ---- Floating tag / filter popover (hidden until the small button is clicked)
+        self.tag_panel = LiquidGlassPanel(
+            self, radius=18, tone="panel", blur=18, object_name="onlinePopup"
         )
-        toolbar_layout = QVBoxLayout(toolbar_panel)
-        toolbar_layout.setContentsMargins(14, 12, 14, 12)
-        toolbar_layout.setSpacing(10)
-        toolbar_layout.addLayout(nav_bar)
-        toolbar_layout.addLayout(search_bar)
-        root.addWidget(toolbar_panel)
+        self.tag_panel.setFixedWidth(444)
+        self.tag_panel.setVisible(False)
+        tp_layout = QVBoxLayout(self.tag_panel)
+        tp_layout.setContentsMargins(14, 12, 14, 12)
+        tp_layout.setSpacing(7)
 
-        # Row 3: Include & Exclude Tag Filter bar (applies to ALL artwork modes + Artist page)
-        self.filter_bar = LiquidGlassPanel(
-            self, radius=18, tone="panel", blur=18, object_name="onlineFilterBar"
-        )
-        fb_layout = QHBoxLayout(self.filter_bar)
-        fb_layout.setContentsMargins(12, 8, 12, 8)
-        fb_layout.setSpacing(8)
+        filter_head = QHBoxLayout()
+        filter_head.setSpacing(6)
+        filter_title = QLabel("标签过滤")
+        filter_title.setProperty("role", "section")
+        filter_head.addWidget(filter_title)
+        filter_hint = QLabel("点击标签：1次包含 · 2次排除 · 3次取消")
+        filter_hint.setProperty("role", "hint")
+        filter_head.addWidget(filter_hint)
+        filter_head.addStretch()
+        self.clear_filter_btn = QPushButton("清除")
+        self.clear_filter_btn.setProperty("size", "small")
+        self.clear_filter_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_filter_btn.setVisible(False)
+        self.clear_filter_btn.clicked.connect(self._clear_tag_filters)
+        filter_head.addWidget(self.clear_filter_btn)
+        tp_layout.addLayout(filter_head)
 
-        inc_lbl = QLabel("包含标签：")
+        filter_grid = QGridLayout()
+        filter_grid.setHorizontalSpacing(6)
+        filter_grid.setVerticalSpacing(6)
+        inc_lbl = QLabel("包含")
         inc_lbl.setProperty("role", "accent")
-        fb_layout.addWidget(inc_lbl)
+        filter_grid.addWidget(inc_lbl, 0, 0)
         self.include_filter_edit = QLineEdit()
         self.include_filter_edit.setPlaceholderText("空格或逗号分隔，如：原创 少女")
         self.include_filter_edit.textChanged.connect(self._on_filter_text_changed)
-        fb_layout.addWidget(self.include_filter_edit, 1)
-
-        exc_lbl = QLabel("排除标签：")
+        filter_grid.addWidget(self.include_filter_edit, 0, 1)
+        exc_lbl = QLabel("排除")
         exc_lbl.setProperty("role", "danger")
-        fb_layout.addWidget(exc_lbl)
+        filter_grid.addWidget(exc_lbl, 1, 0)
         self.exclude_filter_edit = QLineEdit()
-        self.exclude_filter_edit.setPlaceholderText("空格或逗号分隔，如：R-18 漫画")
+        self.exclude_filter_edit.setPlaceholderText("如：R-18 漫画")
         self.exclude_filter_edit.textChanged.connect(self._on_filter_text_changed)
-        fb_layout.addWidget(self.exclude_filter_edit, 1)
+        filter_grid.addWidget(self.exclude_filter_edit, 1, 1)
+        filter_grid.setColumnStretch(1, 1)
+        tp_layout.addLayout(filter_grid)
 
-        self.clear_filter_btn = QPushButton("清除过滤")
-        self.clear_filter_btn.setVisible(False)
-        self.clear_filter_btn.clicked.connect(self._clear_tag_filters)
-        fb_layout.addWidget(self.clear_filter_btn)
-        root.addWidget(self.filter_bar)
-
-        # Collapsible Favorite Tags Panel (sorted by frequency, default top 10)
-        self.tag_panel = LiquidGlassPanel(
-            self, radius=18, tone="panel", blur=18, object_name="onlineTagPanel"
-        )
-        self.tag_panel.setVisible(False)
-        tp_layout = QVBoxLayout(self.tag_panel)
-        tp_layout.setContentsMargins(12, 10, 12, 10)
-        tp_layout.setSpacing(8)
+        divider = QFrame()
+        divider.setObjectName("sideDivider")
+        divider.setFixedHeight(1)
+        tp_layout.addWidget(divider)
 
         tp_head = QHBoxLayout()
-        self.fav_sync_lbl = QLabel("来自线上收藏缓存（增量同步，避免重复全量抓取）")
+        tp_head.setSpacing(6)
+        self.fav_sync_lbl = QLabel("收藏常用标签")
         self.fav_sync_lbl.setProperty("role", "muted")
-        tp_head.addWidget(self.fav_sync_lbl)
-
-        self.sync_bm_btn = QPushButton("同步新收藏")
+        tp_head.addWidget(self.fav_sync_lbl, 1)
+        self.sync_bm_btn = QPushButton("同步")
         self.sync_bm_btn.setProperty("size", "small")
         self.sync_bm_btn.setToolTip("增量抓取线上新增收藏的标签（遇到已缓存的作品即自动停止）")
         self.sync_bm_btn.clicked.connect(lambda: self._start_bookmark_sync(full=False))
         tp_head.addWidget(self.sync_bm_btn)
-        tp_head.addStretch()
+        self.more_tags_btn = QPushButton("更多")
+        self.more_tags_btn.setProperty("size", "small")
+        self.more_tags_btn.setCursor(Qt.PointingHandCursor)
+        self.more_tags_btn.clicked.connect(self._toggle_more_fav_tags)
+        tp_head.addWidget(self.more_tags_btn)
+        tp_layout.addLayout(tp_head)
 
+        tp_src = QHBoxLayout()
+        tp_src.setSpacing(6)
+        self.src_fav_btn = QPushButton("收藏常用")
+        self.src_fav_btn.setCheckable(True)
+        self.src_fav_btn.setChecked(True)
+        self.src_fav_btn.setProperty("size", "small")
+        self.src_fav_btn.clicked.connect(lambda: self._set_tag_source("fav"))
+        tp_src.addWidget(self.src_fav_btn)
         self.src_artist_btn = QPushButton("画师标签")
         self.src_artist_btn.setCheckable(True)
         self.src_artist_btn.setVisible(False)
         self.src_artist_btn.setProperty("size", "small")
         self.src_artist_btn.clicked.connect(lambda: self._set_tag_source("artist"))
-        tp_head.addWidget(self.src_artist_btn)
-
-        self.src_fav_btn = QPushButton("收藏常用标签")
-        self.src_fav_btn.setCheckable(True)
-        self.src_fav_btn.setChecked(True)
-        self.src_fav_btn.setProperty("size", "small")
-        self.src_fav_btn.clicked.connect(lambda: self._set_tag_source("fav"))
-        tp_head.addWidget(self.src_fav_btn)
-
-        action_lbl = QLabel("（点击：1次包含 / 2次排除 / 3次取消）")
-        action_lbl.setProperty("role", "hint")
-        tp_head.addWidget(action_lbl)
+        tp_src.addWidget(self.src_artist_btn)
+        tp_src.addStretch()
         self._refresh_tag_source_btns()
+        tp_layout.addLayout(tp_src)
 
-        self.more_tags_btn = QPushButton("显示更多")
-        self.more_tags_btn.setProperty("size", "small")
-        self.more_tags_btn.clicked.connect(self._toggle_more_fav_tags)
-        tp_head.addWidget(self.more_tags_btn)
-        tp_layout.addLayout(tp_head)
-
-        self.fav_tags_grid = QGridLayout()
+        self._fav_tags_host = QWidget()
+        self.fav_tags_grid = QGridLayout(self._fav_tags_host)
+        self.fav_tags_grid.setContentsMargins(0, 0, 0, 0)
         self.fav_tags_grid.setSpacing(6)
-        tp_layout.addLayout(self.fav_tags_grid)
-        root.addWidget(self.tag_panel)
+        self.fav_tags_grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.fav_tags_scroll = QScrollArea()
+        self.fav_tags_scroll.setWidgetResizable(True)
+        self.fav_tags_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.fav_tags_scroll.setWidget(self._fav_tags_host)
+        self.fav_tags_scroll.setFixedHeight(162)
+        self.fav_tags_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        tp_layout.addWidget(self.fav_tags_scroll)
+
+        # Clicking anywhere outside (or pressing Esc) dismisses the popovers.
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
         # Centered Artist Homepage Header Banner (shown only in 'artist' mode)
         self.artist_header = LiquidGlassPanel(
@@ -554,6 +600,7 @@ class OnlineBrowserWidget(QWidget):
         root.addWidget(self.artist_header)
 
         self.hint_label = QLabel("选择浏览模式或输入关键词开始探索。登录入口位于左侧账号菜单。")
+        self.hint_label.setObjectName("pageHint")
         self.hint_label.setProperty("role", "muted")
         self.hint_label.setContentsMargins(4, 0, 4, 0)
         root.addWidget(self.hint_label)
@@ -633,20 +680,100 @@ class OnlineBrowserWidget(QWidget):
         ordered = sorted(counts.values(), key=lambda x: (-x["cnt"], x["name"].lower()))
         return ordered[: int(limit)]
 
+    def _tool_popup_button(self, btn, checked: bool):
+        btn.blockSignals(True)
+        btn.setChecked(checked)
+        btn.blockSignals(False)
+
+    def _close_popup(self, popup, btn):
+        if popup.isVisible():
+            popup.hide()
+        if btn.isChecked():
+            self._tool_popup_button(btn, False)
+
+    def _close_all_popups(self):
+        self._close_popup(self.search_popup, self.search_toggle_btn)
+        self._close_popup(self.tag_panel, self.tag_picker_btn)
+
+    def _position_popup(self, popup, anchor):
+        popup.adjustSize()
+        width, height = popup.width(), popup.height()
+        bottom_left = anchor.mapTo(self, QPoint(0, anchor.height()))
+        top_right = anchor.mapTo(self, QPoint(anchor.width(), 0))
+        x = top_right.x() - width
+        x = max(8, min(x, max(8, self.width() - width - 8)))
+        y = bottom_left.y() + 6
+        if y + height > self.height() - 8:
+            above = top_right.y() - height - 6
+            y = above if above >= 8 else max(8, self.height() - height - 8)
+        popup.move(x, y)
+
+    def _toggle_search_popup(self, checked: bool):
+        if not checked:
+            self.search_popup.hide()
+            return
+        self._close_popup(self.tag_panel, self.tag_picker_btn)
+        self._position_popup(self.search_popup, self.search_toggle_btn)
+        self.search_popup.show()
+        self.search_popup.raise_()
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
     def _toggle_tag_panel(self, checked: bool):
-        self.tag_panel.setVisible(checked)
-        label_base = "画师标签" if self._tag_source == "artist" else "收藏常用标签"
-        self.tag_picker_btn.setText(f"{label_base} {'▴' if checked else '▾'}")
-        if checked:
-            self._populate_fav_tags()
-            if self._tag_source == "fav":
-                stats = self.db.get_online_bookmark_stats()
-                if stats["count"] == 0 and self.active_provider and self.active_provider.is_logged_in:
-                    self._start_bookmark_sync(full=False)
+        if not checked:
+            self.tag_panel.hide()
+            self._refresh_tool_buttons()
+            return
+        self._close_popup(self.search_popup, self.search_toggle_btn)
+        self._populate_fav_tags()
+        self._position_popup(self.tag_panel, self.tag_picker_btn)
+        self.tag_panel.show()
+        self.tag_panel.raise_()
+        if self._tag_source == "fav":
+            stats = self.db.get_online_bookmark_stats()
+            if stats["count"] == 0 and self.active_provider and self.active_provider.is_logged_in:
+                self._start_bookmark_sync(full=False)
+        self._refresh_tool_buttons()
+
+    def _refresh_tool_buttons(self):
+        inc = _split_tag_tokens(self.include_filter_edit.text())
+        exc = _split_tag_tokens(self.exclude_filter_edit.text())
+        count = len(inc) + len(exc)
+        self.tag_picker_btn.setText(f"标签 {count}" if count else "标签")
+        self.tag_picker_btn.setToolTip(
+            f"已启用 {count} 个标签过滤 · 点击管理" if count else "标签过滤与收藏常用标签"
+        )
+        self.more_tags_btn.setText("收起" if self._show_all_fav_tags else "更多")
+
+    def eventFilter(self, watched, event):
+        et = event.type()
+        if et == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+            if self.search_popup.isVisible() or self.tag_panel.isVisible():
+                self._close_all_popups()
+                return True
+        if et == QEvent.MouseButtonPress and (
+            self.search_popup.isVisible() or self.tag_panel.isVisible()
+        ):
+            if isinstance(watched, QWidget):
+                try:
+                    gp = event.globalPosition().toPoint()
+                    inside = False
+                    for w in (
+                        self.search_popup, self.tag_panel,
+                        self.search_toggle_btn, self.tag_picker_btn,
+                    ):
+                        if w.isVisible() and w.rect().contains(w.mapFromGlobal(gp)):
+                            inside = True
+                            break
+                    if not inside:
+                        self._close_all_popups()
+                except RuntimeError:
+                    pass
+        return super().eventFilter(watched, event)
 
     def _toggle_more_fav_tags(self):
         self._show_all_fav_tags = not self._show_all_fav_tags
-        self.more_tags_btn.setText("只看前 10 个" if self._show_all_fav_tags else "显示更多")
+        self.more_tags_btn.setText("收起" if self._show_all_fav_tags else "更多")
         self._populate_fav_tags()
 
     def _populate_fav_tags(self):
@@ -663,20 +790,19 @@ class OnlineBrowserWidget(QWidget):
         exc_set = set(_split_tag_tokens(self.exclude_filter_edit.text()))
 
         if self._tag_source == "artist" and self.current_mode == "artist":
-            self.fav_sync_lbl.setText(f"画师已加载 {len(self.items)} 件作品的标签统计（按频率降序）：")
+            self.fav_sync_lbl.setText(f"画师作品标签 · 已加载 {len(self.items)} 件")
             tags = self._get_artist_top_tags(limit=limit)
-            empty_msg = "正在等待画师作品加载完成以统计标签…"
+            empty_msg = "等待画师作品加载后统计标签…"
             tip_prefix = "该画师已加载作品中有"
         else:
             stats = self.db.get_online_bookmark_stats()
             last = stats["last_synced_at"][:16].replace("T", " ") if stats["last_synced_at"] else "未同步"
-            self.fav_sync_lbl.setText(f"线上收藏缓存：{stats['count']} 件（上次同步：{last}）")
+            self.fav_sync_lbl.setText(f"收藏缓存 {stats['count']} 件 · {last}")
             tags = self.db.get_online_bookmarked_top_tags(limit=limit)
-            empty_msg = "正在等待同步线上收藏… 点击「同步新收藏」即可建立本地增量缓存。"
+            empty_msg = "暂无收藏标签，点击「同步」建立缓存。"
             tip_prefix = "线上已同步收藏中共有"
 
-        label_base = "画师标签" if self._tag_source == "artist" else "收藏常用标签"
-        self.tag_picker_btn.setText(f"{label_base} {'▴' if self.tag_panel.isVisible() else '▾'}")
+        self._refresh_tool_buttons()
 
         if not tags:
             empty = QLabel(empty_msg)
@@ -684,7 +810,7 @@ class OnlineBrowserWidget(QWidget):
             self.fav_tags_grid.addWidget(empty, 0, 0)
             return
 
-        cols = 5
+        cols = 2
         for idx, t in enumerate(tags):
             name = t["name"]
             trans = t.get("translated_name") or ""
@@ -692,16 +818,20 @@ class OnlineBrowserWidget(QWidget):
             chip = QPushButton()
             chip.setObjectName("tagChip")
             chip.setCursor(Qt.PointingHandCursor)
+            chip.setFixedWidth(190)
             if name in inc_set:
-                chip.setText(f"[+] {base_lbl}")
+                full_text = f"[+] {base_lbl}"
                 chip.setProperty("filter", "include")
             elif name in exc_set:
-                chip.setText(f"[-] {base_lbl}")
+                full_text = f"[-] {base_lbl}"
                 chip.setProperty("filter", "exclude")
             else:
-                chip.setText(base_lbl)
+                full_text = base_lbl
                 chip.setProperty("filter", "neutral")
-            chip.setToolTip(f"{tip_prefix} {t['cnt']} 件包含此标签（点击：1次包含 / 2次排除 / 3次取消）")
+            chip.setText(chip.fontMetrics().elidedText(full_text, Qt.ElideRight, 164))
+            chip.setToolTip(
+                f"{full_text}\n{tip_prefix} {t['cnt']} 件包含此标签（点击：1次包含 / 2次排除 / 3次取消）"
+            )
             chip.clicked.connect(lambda _c=False, tn=name: self._on_fav_tag_clicked(tn))
             self.fav_tags_grid.addWidget(chip, idx // cols, idx % cols)
 
@@ -739,6 +869,7 @@ class OnlineBrowserWidget(QWidget):
             or _split_tag_tokens(self.exclude_filter_edit.text())
         )
         self.clear_filter_btn.setVisible(has_filter)
+        self._refresh_tool_buttons()
         if self.current_mode != "following_artists" and self.items:
             self._rerender_filtered_items()
         if self.tag_panel.isVisible():
@@ -829,7 +960,10 @@ class OnlineBrowserWidget(QWidget):
     def _update_artist_header(self, fallback_avatar_url: str = ""):
         is_artist = self.current_mode == "artist" and bool(self.current_artist_id)
         self.artist_header.setVisible(is_artist)
-        self.filter_bar.setVisible(self.current_mode != "following_artists")
+        allow_filters = self.current_mode != "following_artists"
+        self.tag_picker_btn.setVisible(allow_filters)
+        if not allow_filters:
+            self._close_popup(self.tag_panel, self.tag_picker_btn)
         if not is_artist:
             self._artist_follow_hint = None
             return
@@ -1001,6 +1135,7 @@ class OnlineBrowserWidget(QWidget):
         self._select_mode_combo("search")
         self.rank_combo.setVisible(False)
         self._update_artist_header()
+        self._close_all_popups()
         self._auto_refresh_if_ready()
 
     def _clear_grid(self):
@@ -1165,7 +1300,7 @@ class OnlineBrowserWidget(QWidget):
             if self.tag_panel.isVisible():
                 self._populate_fav_tags()
             else:
-                self.tag_picker_btn.setText("画师标签 ▾")
+                self._refresh_tool_buttons()
 
         inc_tokens = _split_tag_tokens(self.include_filter_edit.text())
         exc_tokens = _split_tag_tokens(self.exclude_filter_edit.text())
@@ -1526,3 +1661,8 @@ class OnlineBrowserWidget(QWidget):
         super().resizeEvent(event)
         if self._ordered_cards or self._ordered_artist_cards:
             self._resize_timer.start()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if hasattr(self, "search_popup"):
+            self._close_all_popups()

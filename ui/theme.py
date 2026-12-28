@@ -9,8 +9,8 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 # ---- Core palette -----------------------------------------------------------
 TEXT = "#F5F5F7"
-TEXT_SECONDARY = "#B9BBC8"
-TEXT_TERTIARY = "#8B8D9E"
+TEXT_SECONDARY = "#D4D8E5"
+TEXT_TERTIARY = "#B4B9CC"
 ACCENT = "#0A84FF"
 ACCENT_HOVER = "#3E9BFF"
 ACCENT_PRESSED = "#0071E3"

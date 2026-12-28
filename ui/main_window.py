@@ -88,13 +88,13 @@ class MainWindow(FramelessMainWindow):
 
         content = QWidget()
         column = QVBoxLayout(content)
-        column.setContentsMargins(16, 10, 16, 6)
-        column.setSpacing(12)
+        column.setContentsMargins(16, 8, 16, 6)
+        column.setSpacing(10)
         header = LiquidGlassPanel(
             content, radius=22, tone="hero", blur=20, object_name="heroPanel"
         )
         heading = QHBoxLayout(header)
-        heading.setContentsMargins(22, 14, 22, 14)
+        heading.setContentsMargins(20, 10, 20, 10)
         heading.setSpacing(14)
         heading_text = QVBoxLayout()
         heading_text.setSpacing(3)
