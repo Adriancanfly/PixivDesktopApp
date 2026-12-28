@@ -152,6 +152,14 @@ class BaseSourceProvider(ABC):
     def artist_url(self, artist_id: int) -> str:
         return ""
 
+    def get_work_links(self, illust: dict) -> List[dict]:
+        return []
+
+    def resolve_artist_links(
+        self, artist_id: int, artist_name: str = "", artist_account: str = ""
+    ) -> List[dict]:
+        return []
+
     def register_artist(self, artist_id: int, artist_name: str = "", artist_account: str = ""):
         """Optional hook to teach providers how a synthetic artist ID maps to a site tag."""
         return None

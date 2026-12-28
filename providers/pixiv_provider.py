@@ -80,6 +80,26 @@ class PixivProvider(BaseSourceProvider):
     def artist_url(self, artist_id):
         return f"{self.base_url}/users/{int(artist_id)}"
 
+    def get_work_links(self, illust):
+        iid = int(illust.get("illust_id") or 0)
+        if not iid:
+            return []
+        return [{
+            "link_type": "pixiv_illust",
+            "external_id": str(iid),
+            "url": self.work_url(iid),
+        }]
+
+    def resolve_artist_links(self, artist_id, artist_name="", artist_account=""):
+        aid = int(artist_id or 0)
+        if not aid:
+            return []
+        return [{
+            "link_type": "pixiv_user",
+            "external_id": str(aid),
+            "url": self.artist_url(aid),
+        }]
+
     @property
     def is_logged_in(self) -> bool:
         return self.client.is_logged_in

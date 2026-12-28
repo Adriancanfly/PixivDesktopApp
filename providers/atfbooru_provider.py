@@ -9,6 +9,61 @@ from providers.booru_base import BooruProviderBase
 from source_accounts import SourceAccountConfig
 
 
+_PIXIV_ARTWORK_RE = re.compile(
+    r"pixiv\.net/(?:[a-z]{2}/)?artworks/(\d+)", re.I
+)
+_PIXIV_USER_RE = re.compile(r"pixiv\.net/users/(\d+)", re.I)
+_PIXIV_STACC_RE = re.compile(r"pixiv\.net/stacc/([A-Za-z0-9_\-]+)", re.I)
+
+
+def extract_work_links_from_post(post: dict):
+    links = []
+    pid = post.get("pixiv_id")
+    try:
+        pid = int(pid or 0)
+    except Exception:
+        pid = 0
+    if pid > 0:
+        links.append({
+            "link_type": "pixiv_illust",
+            "external_id": str(pid),
+            "url": f"https://www.pixiv.net/artworks/{pid}",
+        })
+    else:
+        match = _PIXIV_ARTWORK_RE.search(post.get("source") or "")
+        if match:
+            pid = match.group(1)
+            links.append({
+                "link_type": "pixiv_illust",
+                "external_id": pid,
+                "url": f"https://www.pixiv.net/artworks/{pid}",
+            })
+    return links
+
+
+def extract_artist_links_from_html(html: str):
+    links, seen = [], set()
+    for match in _PIXIV_USER_RE.finditer(html or ""):
+        uid = match.group(1)
+        if ("pixiv_user", uid) not in seen:
+            seen.add(("pixiv_user", uid))
+            links.append({
+                "link_type": "pixiv_user",
+                "external_id": uid,
+                "url": f"https://www.pixiv.net/users/{uid}",
+            })
+    for match in _PIXIV_STACC_RE.finditer(html or ""):
+        slug = match.group(1)
+        if ("pixiv_stacc", slug) not in seen:
+            seen.add(("pixiv_stacc", slug))
+            links.append({
+                "link_type": "pixiv_stacc",
+                "external_id": slug,
+                "url": f"https://www.pixiv.net/stacc/{slug}",
+            })
+    return links
+
+
 def _js_string(html: str, name: str):
     m = re.search(r'const\s+' + name + r'\s*=\s*"([^"]*)"', html)
     return m.group(1) if m else None
@@ -529,6 +584,10 @@ class ATFBooruProvider(BooruProviderBase):
         file_url = post.get("file_url") or ""
         large_url = post.get("large_file_url") or file_url
         preview = post.get("preview_file_url") or large_url
+        try:
+            pixiv_id = int(post.get("pixiv_id") or 0)
+        except Exception:
+            pixiv_id = 0
         return {
             "source": self.source_id, "illust_id": iid, "artist_id": artist_id,
             "artist_name": artist_name, "artist_account": artist_account,
@@ -539,12 +598,33 @@ class ATFBooruProvider(BooruProviderBase):
             "height": int(post.get("image_height") or 0),
             "total_bookmarks": int(post.get("fav_count") or 0), "total_view": 0,
             "x_restrict": x_restrict, "caption": post.get("source") or "",
+            "origin_url": post.get("source") or "", "pixiv_id": pixiv_id,
             "tags": tags, "thumb_url": preview, "large_url": large_url,
             "original_urls": [file_url] if file_url else [],
             "is_bookmarked": bool(post.get("is_favorited", False)),
             "artist_is_followed": self.is_artist_followed_local(artist_id),
             "artist_avatar_url": "",
         }
+
+    def get_work_links(self, illust):
+        post_like = {
+            "pixiv_id": illust.get("pixiv_id"),
+            "source": illust.get("origin_url") or illust.get("caption", ""),
+        }
+        return extract_work_links_from_post(post_like)
+
+    def resolve_artist_links(self, artist_id, artist_name="", artist_account=""):
+        tag = (artist_account or artist_name or "").strip().lower().replace(" ", "_")
+        if not tag:
+            return []
+        url = self.base_url.rstrip("/") + "/artists/show_or_new"
+        try:
+            resp = self._get(url, params={"name": tag}, timeout=30)
+            if resp.status_code != 200:
+                return []
+            return extract_artist_links_from_html(resp.text or "")
+        except Exception:
+            return []
 
     def fetch_online_feed(self, mode="latest", keyword="", ranking_mode="",
                           search_sort="date_desc", artist_id=None, artist_name="",

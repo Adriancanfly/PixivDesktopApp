@@ -49,6 +49,7 @@ class BooruProviderBase(BaseSourceProvider):
     supports_tag_update = False
 
     def __init__(self, proxy: str = "", config=None):
+        self._config = config
         self._session = requests.Session()
         self._session.headers.update({
             "User-Agent": USER_AGENT,
