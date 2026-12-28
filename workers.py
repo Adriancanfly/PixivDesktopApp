@@ -8,7 +8,144 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 import config as _cfg
+from image_utils import HashIndex, compute_image_hashes
 from providers.base import UnavailableIllustError
+
+
+class HashScanWorker(QThread):
+    """Compute missing local image hashes and create review-only candidates."""
+
+    progress = Signal(int, int, str)
+    finished_summary = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, db, config, force=False):
+        super().__init__()
+        self.db = db
+        self.config = config
+        self.force = bool(force)
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def _config_value(self, key, default):
+        if self.config is None:
+            return default
+        getter = getattr(self.config, "get", None)
+        if callable(getter):
+            return getter(key, default)
+        if isinstance(self.config, dict):
+            return self.config.get(key, default)
+        return default
+
+    @staticmethod
+    def _ref(row):
+        return {
+            "source": row["source"],
+            "illust_id": int(row["illust_id"]),
+            "page_index": int(row["page_index"]),
+        }
+
+    def run(self):
+        scanned = 0
+        failed = 0
+        pairs_added = 0
+        stopped = False
+        try:
+            items = self.db.get_images_missing_hashes()
+            # A forced scan is useful after changing the threshold or repairing
+            # files.  Keep it bounded to rows currently present in images.
+            if self.force:
+                rows = self.db._conn().execute(
+                    "SELECT source, illust_id, page_index, file_path "
+                    "FROM images ORDER BY source, illust_id, page_index"
+                ).fetchall()
+                items = [dict(row) for row in rows]
+
+            total = len(items)
+            computed = []
+            for index, item in enumerate(items, start=1):
+                if self._stop_event.is_set():
+                    stopped = True
+                    break
+                label = (
+                    f"扫描相似图片 {index}/{total} "
+                    f"({item['source']} #{item['illust_id']})"
+                )
+                self.progress.emit(index, total, label)
+                data = compute_image_hashes(item["file_path"])
+                if not data:
+                    failed += 1
+                    continue
+
+                self.db.upsert_image_hash(
+                    item["source"], item["illust_id"], item["page_index"], data
+                )
+                scanned += 1
+                computed.append((item, data))
+
+            try:
+                threshold = int(self._config_value("dedup_phash_threshold", 8))
+            except (TypeError, ValueError):
+                threshold = 8
+            threshold = max(0, threshold)
+            records = [
+                record for record in self.db.get_image_hashes()
+                if record.get("phash")
+            ]
+            index = HashIndex(records) if records else None
+            seen_pairs = set()
+            for item, data in computed:
+                current = self._ref(item)
+                hits = index.query(
+                    data["phash"],
+                    data["aspect"],
+                    threshold=threshold,
+                ) if index else []
+                for record, distance, aspect_delta in hits:
+                    other = {
+                        "source": record["source"],
+                        "illust_id": int(record["illust_id"]),
+                        "page_index": int(record["page_index"]),
+                    }
+                    if other == current:
+                        continue
+                    pair_key = tuple(sorted((
+                        (
+                            str(current["source"]),
+                            int(current["illust_id"]),
+                            int(current["page_index"]),
+                        ),
+                        (
+                            str(other["source"]),
+                            int(other["illust_id"]),
+                            int(other["page_index"]),
+                        ),
+                    )))
+                    if pair_key in seen_pairs:
+                        continue
+                    seen_pairs.add(pair_key)
+                    self.db.add_duplicate_pair(
+                        current,
+                        other,
+                        distance,
+                        aspect_delta,
+                        reason="hash_similar",
+                        origin="scan",
+                    )
+                    pairs_added += 1
+
+            if not stopped and self._stop_event.is_set():
+                stopped = True
+            self.finished_summary.emit({
+                "scanned": scanned,
+                "failed": failed,
+                "pairs_added": pairs_added,
+                "stopped": stopped,
+            })
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 

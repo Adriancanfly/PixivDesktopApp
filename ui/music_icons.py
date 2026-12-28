@@ -5,6 +5,7 @@ from PySide6.QtGui import QIcon, QPixmap
 _PATHS = {
     "library": '<rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="16" rx="1.5"/><path d="m17 6 3-1 3 14-3 1z"/>',
     "explore": '<circle cx="12" cy="12" r="9"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5z"/>',
+    "duplicate": '<rect x="7" y="7" width="11" height="11" rx="2"/><path d="M5 17H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v1"/>',
     "download": '<path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/>',
     "settings": '<path d="M9.5 3h5l.7 3 2 .9 2.6-1.5 2.5 4.3-2.3 2 .1 2.4 2.2 2-2.5 4.3-2.8-1.3-2 .9-.5 2.5h-5L9 19l-2-.9-2.7 1.4-2.5-4.3 2.3-2-.1-2.4-2.2-2 2.5-4.3L7 6l2-.9z"/><circle cx="12" cy="12" r="3"/>',
     "account": '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-5 3.6-8 8-8s8 3 8 8"/>',

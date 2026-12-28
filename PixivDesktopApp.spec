@@ -27,6 +27,7 @@ hiddenimports = [
     "ui.booru_login_dialog",
     "ui.blacklist_dialog",
     "ui.login_dialog",
+    "ui.duplicate_review",
     "providers.atfbooru_provider",
     "providers.booru_base",
 ]

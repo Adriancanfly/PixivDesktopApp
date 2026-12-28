@@ -954,6 +954,22 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def get_images_missing_hashes(self):
+        """Return local image rows that do not have a computed hash yet."""
+        rows = self._conn().execute(
+            """
+            SELECT i.source, i.illust_id, i.page_index, i.file_path
+            FROM images i
+            LEFT JOIN image_hashes h
+              ON h.source=i.source
+             AND h.illust_id=i.illust_id
+             AND h.page_index=i.page_index
+            WHERE h.sha256 IS NULL
+            ORDER BY i.source, i.illust_id, i.page_index
+            """
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def get_image_hash(self, source, illust_id, page_index):
         source = self._norm_source(source)
         row = self._conn().execute(

@@ -15,6 +15,7 @@ from source_accounts import SourceAccountConfig
 from ui.appearance_dialog import appearance_options
 from ui.background import BackgroundRenderer
 from ui.download_manager import DownloadManagerWidget
+from ui.duplicate_review import DuplicateReviewWidget
 from ui.liquid_glass import LiquidGlassPanel
 from ui.local_gallery import LocalGalleryWidget
 from ui.online_browser import OnlineBrowserWidget
@@ -120,8 +121,16 @@ class MainWindow(FramelessMainWindow):
             self.db, self.registry, self.config
         )
         self.online_page = OnlineBrowserWidget(self.registry, self.db, self.config)
+        self.duplicate_page = DuplicateReviewWidget(
+            self.registry, self.db, self.config
+        )
         self.download_page = DownloadManagerWidget(self.registry, self.db, self.config)
-        for page in (self.local_page, self.online_page, self.download_page):
+        for page in (
+            self.local_page,
+            self.online_page,
+            self.duplicate_page,
+            self.download_page,
+        ):
             self.stack.addWidget(page)
         column.addWidget(self.stack, 1)
         outer.addWidget(content, 1)
@@ -135,6 +144,9 @@ class MainWindow(FramelessMainWindow):
         self.local_page.progress_changed.connect(self._update_status_progress)
         self.local_page.open_artist_online.connect(self._open_artist_online)
         self.online_page.illust_downloaded.connect(lambda _id: self.local_page.refresh_all())
+        self.online_page.illust_downloaded.connect(
+            lambda _id: self.duplicate_page.refresh_groups()
+        )
         self.online_page.status_changed.connect(lambda msg: self.statusBar().showMessage(msg, 5000))
         self.online_page.progress_changed.connect(self._update_status_progress)
         self.online_page.bookmarked_illust.connect(self._on_online_bookmarked)
@@ -143,7 +155,12 @@ class MainWindow(FramelessMainWindow):
             and self.download_page.enqueue_priority_download(item)
         )
         self.download_page.library_updated.connect(self.local_page.refresh_all)
+        self.download_page.library_updated.connect(self.duplicate_page.refresh_groups)
         self.download_page.progress_changed.connect(self._update_status_progress)
+        self.duplicate_page.status_changed.connect(
+            lambda msg: self.statusBar().showMessage(msg, 6000)
+        )
+        self.duplicate_page.progress_changed.connect(self._update_status_progress)
 
         status = QStatusBar()
         status.setMouseTracking(True)
@@ -168,6 +185,7 @@ class MainWindow(FramelessMainWindow):
         title, subtitle = (
             ("本地资料库", "浏览已保存的作品、画师与标签"),
             ("在线探索", f"在 {source_name} 浏览作品、关注与收藏"),
+            ("本地查重", "扫描本地相似图片并处理重复"),
             ("自动下载", f"{source_name} 同步、下载与占位图修复"),
         )[index]
         self.page_title.setText(title)
@@ -175,6 +193,7 @@ class MainWindow(FramelessMainWindow):
         chip = (
             "本地归档",
             f"{source_name} 在线",
+            "相似度查重",
             f"{source_name} 同步",
         )[index]
         self.header_chip.setText(chip)
@@ -295,7 +314,12 @@ class MainWindow(FramelessMainWindow):
             pass
 
     def _is_busy_for_migration(self) -> bool:
-        for page in (self.download_page, self.local_page, self.online_page):
+        for page in (
+            self.download_page,
+            self.local_page,
+            self.online_page,
+            self.duplicate_page,
+        ):
             try:
                 if hasattr(page, "is_busy") and page.is_busy():
                     return True
@@ -353,7 +377,12 @@ class MainWindow(FramelessMainWindow):
                 self.statusBar().showMessage(f"已优先排入作品 #{illust['illust_id']}", 6000)
 
     def _shutdown_workers(self):
-        for page in (self.download_page, self.local_page, self.online_page):
+        for page in (
+            self.download_page,
+            self.local_page,
+            self.online_page,
+            self.duplicate_page,
+        ):
             try:
                 page.shutdown()
             except Exception:
