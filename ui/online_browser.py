@@ -132,7 +132,7 @@ class OnlineIllustCard(LiquidGlassPanel):
         layout.setSpacing(6)
 
         # Square cover thumbnail (non-square images are center-cropped).
-        self.thumb_lbl = ArtworkLabel("加载缩略图…", radius=14)
+        self.thumb_lbl = ArtworkLabel("加载缩略图…", radius=10)
         self.thumb_lbl.setFixedSize(self.THUMB_SIZE, self.THUMB_SIZE)
         self.thumb_lbl.setAlignment(Qt.AlignCenter)
         self.thumb_lbl.setCursor(Qt.PointingHandCursor)

@@ -107,7 +107,7 @@ class LocalIllustCard(LiquidGlassPanel):
         layout.setSpacing(6)
 
         # Square cover thumbnail (non-square images are center-cropped).
-        self.thumb_lbl = ArtworkLabel("加载中…", radius=14)
+        self.thumb_lbl = ArtworkLabel("加载中…", radius=10)
         self.thumb_lbl.setFixedSize(self.THUMB_SIZE, self.THUMB_SIZE)
         self.thumb_lbl.setAlignment(Qt.AlignCenter)
         self.thumb_lbl.setProperty("role", "hint")

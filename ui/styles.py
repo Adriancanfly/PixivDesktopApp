@@ -285,7 +285,7 @@ QPushButton#pillToolBtn {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
         stop:0 rgba(255, 255, 255, 34), stop:1 rgba(255, 255, 255, 14));
     color: {T}; border: 1px solid rgba(255, 255, 255, 44);
-    border-radius: 16px; padding: 6px 13px; font-size: 12px; font-weight: 600;
+    border-radius: 13px; padding: 6px 13px; font-size: 12px; font-weight: 600;
 }}
 QPushButton#pillToolBtn:hover {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
