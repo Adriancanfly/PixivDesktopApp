@@ -32,7 +32,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-exe
-          path: dist/PixivDesktopApp.exe
+          path: dist/PixivDesktopApp
 
   package-and-release:
     needs: build-windows-exe
@@ -53,7 +53,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: windows-exe
-          path: dist
+          path: dist/app_build
 
       - name: Build release archive
         env:
@@ -82,9 +82,10 @@ jobs:
             --exclude='.env' \
             --exclude='*.env' \
             ./ "dist/${PKG_DIR}/"
-          # Ship the packaged executable inside the single release archive so
-          # users can unzip and double-click PixivDesktopApp.exe directly.
-          cp "dist/PixivDesktopApp.exe" "dist/${PKG_DIR}/PixivDesktopApp.exe"
+          # Ship the packaged application folder (PixivDesktopApp.exe + _internal)
+          # inside the single release archive so users can unzip and double-click
+          # PixivDesktopApp.exe directly without any temp-DLL extraction issues.
+          cp -r "dist/app_build/." "dist/${PKG_DIR}/"
           (cd dist && zip -r "${ZIP_NAME}" "${PKG_DIR}")
           (cd dist && sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
           ls -lh dist/

@@ -197,27 +197,52 @@ def download_github_release_zip(
 
 
 def extract_exe_from_zip(zip_path: Path, dest_dir: Optional[Path] = None) -> Path:
-    """Extract the bundled PixivDesktopApp.exe from a release archive."""
+    """Extract the bundled application (exe + optional _internal folder).
+
+    Release archives contain the application folder built by PyInstaller
+    (PixivDesktopApp.exe together with _internal/) next to the source files.
+    Only those runtime files are extracted into the staging directory.
+    """
     zip_path = Path(zip_path)
+    stage_root = Path(dest_dir) if dest_dir is not None else (UPDATES_DIR / "pending_app")
+    if stage_root.exists():
+        shutil.rmtree(stage_root, ignore_errors=True)
+    stage_root.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
-        candidates = []
+        members = []
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            base = info.filename.replace("\\", "/").rsplit("/", 1)[-1]
+            name = info.filename.replace("\\", "/")
+            base = name.rsplit("/", 1)[-1]
             if base.lower().endswith(".exe"):
-                candidates.append((base, info))
-        if not candidates:
+                members.append((base, name, info))
+        if not members:
             raise RuntimeError("该压缩包中不包含可执行文件（PixivDesktopApp.exe）。")
-        chosen = next(
-            (item for item in candidates if item[0].lower() == "pixivdesktopapp.exe"),
-            candidates[0],
+        chosen_base, chosen_name, chosen_info = next(
+            (item for item in members if item[0].lower() == "pixivdesktopapp.exe"),
+            members[0],
         )
-        target_dir = Path(dest_dir) if dest_dir is not None else UPDATES_DIR
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / chosen[0]
-        with zf.open(chosen[1], "r") as src, open(target, "wb") as dst:
+        prefix = chosen_name.rsplit("/", 1)[0] + "/" if "/" in chosen_name else ""
+        target = stage_root / chosen_base
+        with zf.open(chosen_info, "r") as src, open(target, "wb") as dst:
             shutil.copyfileobj(src, dst)
+        # Extract the PyInstaller runtime folder (_internal) next to the exe.
+        internal_prefix = prefix + "_internal/"
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.replace("\\", "/")
+            if not name.startswith(internal_prefix):
+                continue
+            rel = name[len(prefix):]
+            rel_path = Path(rel)
+            if ".." in rel_path.parts or rel_path.is_absolute():
+                continue
+            dest = stage_root / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
     return target
 
 
@@ -368,7 +393,10 @@ def apply_update_zip(
             if (
                 rel_path.parts[0] in PROTECTED_TOP_DIRS
                 or rel_path.suffix.lower() in PROTECTED_EXTS
-                or (not is_frozen_app() and rel_path.suffix.lower() == ".exe")
+                or (
+                    not is_frozen_app()
+                    and (rel_path.suffix.lower() == ".exe" or rel_path.parts[0] == "_internal")
+                )
             ):
                 skipped_files.append(rel)
                 continue
@@ -805,11 +833,12 @@ _PENDING_RELAUNCH_SCRIPT: Optional[Path] = None
 
 
 def stage_exe_update(new_exe_path: Path, log_cb=None) -> dict:
-    """Stage a downloaded .exe to replace the running frozen executable.
+    """Stage a downloaded application build to replace the running frozen app.
 
-    The actual file swap happens in a tiny batch script after this process
-    exits (Windows locks running executables), so the executable can update
-    itself without any external Python installation.
+    Supports the onedir layout (PixivDesktopApp.exe + _internal/).  The actual
+    swap happens in a tiny batch script after this process exits (Windows
+    locks running executables), so the app can update itself without any
+    external Python installation.
     """
     global _PENDING_RELAUNCH_SCRIPT
 
@@ -826,36 +855,46 @@ def stage_exe_update(new_exe_path: Path, log_cb=None) -> dict:
     if source == target:
         raise RuntimeError("新版本文件与当前程序相同。")
     UPDATES_DIR.mkdir(parents=True, exist_ok=True)
-    staged = UPDATES_DIR / f"{target.stem}_pending{target.suffix}"
-    log("正在准备新版本程序文件…")
-    shutil.copyfile(source, staged)
-    try:
-        if source.parent.resolve() == UPDATES_DIR.resolve() and source.name.startswith(target.stem + "_v"):
-            source.unlink(missing_ok=True)
-    except OSError:
-        pass
+    stage_dir = UPDATES_DIR / "pending_app"
+    if source.parent.resolve() != stage_dir.resolve():
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        log("正在准备新版本程序文件…")
+        shutil.copyfile(source, stage_dir / target.name)
+        sibling_internal = source.parent / "_internal"
+        if sibling_internal.is_dir():
+            log("正在准备运行库文件（_internal）…")
+            shutil.copytree(sibling_internal, stage_dir / "_internal")
 
     script = UPDATES_DIR / "apply_update.cmd"
     lines = [
         "@echo off",
         "setlocal",
-        f'cd /d "{target.parent}"',
-        f'set "TARGET={target}"',
-        f'set "SOURCE={staged}"',
+        f'set "TARGET_DIR={target.parent}"',
+        f'set "STAGE_DIR={stage_dir}"',
+        f'set "EXE_NAME={target.name}"',
         "ping -n 2 127.0.0.1 >nul",
         ":retry",
-        'copy /Y "%SOURCE%" "%TARGET%" >nul',
+        'copy /Y "%STAGE_DIR%\\%EXE_NAME%" "%TARGET_DIR%\\%EXE_NAME%" >nul 2>nul',
         "if errorlevel 1 (",
-        "  timeout /t 1 /nobreak >nul",
+        "  ping -n 2 127.0.0.1 >nul",
         "  goto retry",
         ")",
-        'del "%SOURCE%" >nul 2>nul',
-        'start "" "%TARGET%"',
+        'if not exist "%STAGE_DIR%\\_internal" goto launch',
+        'robocopy "%STAGE_DIR%\\_internal" "%TARGET_DIR%\\_internal" /MIR /NFL /NDL /NJH /NJS /NP >nul',
+        "if errorlevel 8 (",
+        "  ping -n 2 127.0.0.1 >nul",
+        "  goto retry",
+        ")",
+        ":launch",
+        'start "" "%TARGET_DIR%\\%EXE_NAME%"',
+        'rmdir /s /q "%STAGE_DIR%" >nul 2>nul',
         'del "%~f0" >nul 2>nul',
     ]
     script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
     _PENDING_RELAUNCH_SCRIPT = script
-    log("新版本已就绪，退出后会自动替换当前程序并重新启动。")
+    log("新版本已就绪，退出后会自动替换程序与运行库并重新启动。")
     return {
         "new_version": "",
         "updated_count": 1,

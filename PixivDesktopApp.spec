@@ -1,10 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller build recipe: single-file windowed Windows executable.
+"""PyInstaller build recipe: windowed Windows application folder.
 
 Build from the repository root:
     python -m PyInstaller --noconfirm --clean PixivDesktopApp.spec
-The output is dist/PixivDesktopApp.exe with Python, PySide6, Pillow and all
-other dependencies bundled; user data is stored next to the executable.
+The output is dist/PixivDesktopApp/ containing PixivDesktopApp.exe and the
+_internal dependency folder (Python, PySide6, Pillow, ...).  Using a folder
+bundle avoids unpacking Python DLLs into %TEMP% on every launch, which is
+both faster and far more reliable with antivirus / security software.
+User data (data/, downloads/, ...) is stored next to the executable.
 """
 from PyInstaller.utils.hooks import collect_all
 
@@ -92,9 +95,8 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="PixivDesktopApp",
     debug=False,
     bootloader_ignore_signals=False,
@@ -109,4 +111,14 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon="assets/app.ico",
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="PixivDesktopApp",
 )
