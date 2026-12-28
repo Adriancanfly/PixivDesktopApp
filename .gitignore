@@ -19,6 +19,7 @@ __pycache__/
 build/
 dist/
 *.spec
+!PixivDesktopApp.spec
 *.zip
 
 # IDE & OS files

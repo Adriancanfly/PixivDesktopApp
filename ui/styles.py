@@ -29,13 +29,13 @@ def build_stylesheet(glass: bool | None = None) -> str:
     if glass:
         sidebar_bg = theme.rgba(sidebar_s, 158)
         dialog_solid = theme.mix(ambient, (16, 18, 26), 0.74)
-        field_focus = "rgba(10, 14, 24, 206)"
+        field_focus = "rgba(14, 18, 30, 168)"
         menu_bg = "rgba(18, 20, 30, 242)"
         list_bg = "rgba(8, 10, 17, 104)"
         soft_panel = "rgba(10, 12, 20, 104)"
         input_bg = (
             "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 rgba(5, 7, 12, 176), stop:1 rgba(16, 19, 30, 118))"
+            "stop:0 rgba(10, 13, 24, 128), stop:1 rgba(30, 36, 56, 84))"
         )
         panel_fill = (
             "qlineargradient(x1:0, y1:0, x2:0, y2:1, "

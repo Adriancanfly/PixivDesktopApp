@@ -1,8 +1,25 @@
 # Pixiv 画廊助手（桌面版）
 
-一款基于 `PySide6` + `pixivpy3` 构建的 Pixiv 桌面端画廊与自动归档工具（当前版本：**v1.18.0**）。支持登录 Pixiv、自动下载关注画师与线上收藏、自动保存与更新 Pixiv 标签、占位图检测修复、多维度本地筛选浏览以及在线浏览，并预留了多站点可扩展架构。
+一款基于 `PySide6` + `pixivpy3` 构建的 Pixiv 桌面端画廊与自动归档工具（当前版本：**v1.18.1**）。支持登录 Pixiv、自动下载关注画师与线上收藏、自动保存与更新 Pixiv 标签、占位图检测修复、多维度本地筛选浏览以及在线浏览，并预留了多站点可扩展架构。
 
 > **⚠️ 重要声明**：本项目为**非官方**桌面客户端，仅供个人学习交流与管理自有收藏/关注作品使用。请遵守 [Pixiv 服务条款](https://www.pixiv.net/terms/)，合理控制请求频率。请勿将本项目用于批量爬取、二次分发他人版权作品或任何违法违规用途。
+
+## v1.18.1 更新内容
+
+### 液态玻璃细节修复
+- 液态玻璃面板与对话框改用连续曲率圆角（iOS 风格 squircle），修复大圆角处过渡生硬、像被截断的问题。
+- 柔化玻璃边缘高光：移除紧贴描边的第二条硬轮廓线，改为柔和内发光带；顶部高光条改为两端渐隐；降低颗粒噪点强度。
+- 输入框、下拉框等控件调亮并提高通透度，在浅色或明亮背景图片上不再呈现生硬的深色色块。
+
+### 新增 Windows 单文件 exe
+- 新增 PyInstaller 打包配置（`PixivDesktopApp.spec`）与应用图标（`assets/app.ico`）。
+- Release 新增 `PixivDesktopApp_v1.18.1_win64.exe`：已内置 Python、PySide6、Pillow、pixivpy3、requests 等全部运行依赖，下载后双击即可运行，**无需安装 Python 或任何依赖**。
+- 打包版以无控制台窗口模式启动，不再弹出命令行黑框；源码运行 `run.bat` 也改为使用 `pythonw` 启动。
+- 打包版的配置、数据库、下载与缓存数据保存在 exe 同目录的 `data/`、`downloads/` 中，替换 exe 不会丢失数据。
+- 打包版内置自更新与线上回退支持：自动下载新版 exe，退出后替换自身并重新启动。
+- GitHub Actions 发版流程新增 Windows 可执行文件自动构建，后续版本会同时发布 exe 与源码 zip。
+
+**完整变更对比 / Full Changelog**: https://github.com/Adriancanfly/PixivDesktopApp/compare/v1.18.0...v1.18.1
 
 ## v1.18.0 更新内容
 
@@ -105,11 +122,24 @@
 
 环境要求：**Python 3.9+**（推荐 3.10–3.12）。
 
-### Windows
+### Windows 单文件版（推荐，无需安装 Python）
+1. 从 [GitHub Releases](https://github.com/Adriancanfly/PixivDesktopApp/releases/latest) 下载最新的 `PixivDesktopApp_v*_win64.exe`（可同时下载同名 `.sha256` 校验文件）。
+2. 将 exe 放到一个有写入权限的文件夹后双击运行即可，无需安装 Python 或任何依赖，也不会出现命令行窗口。
+3. 首次运行会在 exe 同目录创建 `data/`、`downloads/`、`backups/`、`updates/`，分别保存配置与数据库、下载的原图、备份和更新文件。移动或更新 exe 时请保留这些目录。
+
+### Windows 源码运行
 1. 安装 Python 3.9 或更高版本（安装时勾选 **Add Python to PATH**）。
 2. 双击运行 **`run.bat`**。
    - 首次运行会自动创建 `.venv` 虚拟环境并安装 `requirements.txt` 中的依赖（`PySide6`、`pixivpy3`、`requests`、`PySocks`、`Pillow`）。
-   - 之后每次双击即可直接启动。
+   - 之后每次双击即可直接启动，脚本通过 `pythonw` 后台启动，不会保留命令行窗口。
+
+### 自行打包 exe
+```bat
+pip install -r requirements.txt pyinstaller
+python tools\make_icon.py
+python -m PyInstaller --noconfirm --clean PixivDesktopApp.spec
+```
+生成的单文件可执行程序位于 `dist\PixivDesktopApp.exe`。
 
 ### macOS / Linux
 ```bash
@@ -137,7 +167,7 @@ python main.py
 
 如果你 Fork 本仓库并希望使用内置的 GitHub Releases 在线更新功能：
 1. 修改 [version.py](version.py) 中的 `UPDATE_GITHUB_REPO` 为你自己的 `用户名/仓库名`。
-2. 推送形如 `v1.15.0` 的 Git Tag，仓库内置的 GitHub Actions（`.github/workflows/release.yml`）会自动打包干净的 Release `.zip` 与 `.sha256` 校验文件并发布到 Releases。
+2. 推送形如 `v1.15.0` 的 Git Tag，仓库内置的 GitHub Actions（`.github/workflows/release.yml`）会自动构建 Windows 单文件 exe、打包干净的源码 Release `.zip` 与对应 `.sha256` 校验文件并发布到 Releases。
 3. 发布前更新仓库根目录的 [`RELEASE_NOTES.md`](RELEASE_NOTES.md)，工作流会将其内容作为 Release 更新说明一并发布。
 
 ## 多站点可扩展架构

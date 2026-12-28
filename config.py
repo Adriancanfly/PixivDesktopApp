@@ -1,8 +1,17 @@
 import json
+import sys
 import threading
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
+def _is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+# When packaged as a PyInstaller executable, __file__ lives in a temporary
+# extraction folder.  Keep user data next to the .exe so it survives updates.
+APP_DIR = Path(sys.executable).resolve().parent if _is_frozen() else Path(__file__).resolve().parent
+# Bundled read-only resources (icon, etc.) are extracted to sys._MEIPASS.
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
 DATA_DIR = APP_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 

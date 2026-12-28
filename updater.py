@@ -12,7 +12,15 @@ from typing import List, Optional, Tuple
 
 import requests
 
-APP_DIR = Path(__file__).resolve().parent
+
+def is_frozen_app() -> bool:
+    """True when running from a packaged PyInstaller executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
+# In a one-file executable __file__ points into a temporary extraction folder;
+# keep updates/ and backups/ next to the .exe instead.
+APP_DIR = Path(sys.executable).resolve().parent if is_frozen_app() else Path(__file__).resolve().parent
 UPDATES_DIR = APP_DIR / "updates"
 BACKUPS_DIR = APP_DIR / "backups"
 
@@ -108,16 +116,12 @@ def check_github_update(
     notes = (data.get("body") or "").strip()
     html_url = data.get("html_url") or f"https://github.com/{clean_repo}/releases"
 
-    # Prefer uploaded .zip asset; fallback to GitHub source zipball
+    # Source installs update from the source .zip; the packaged .exe updates
+    # itself from the Windows executable asset.
     download_url = ""
     asset_name = ""
-    for asset in data.get("assets") or []:
-        name = asset.get("name") or ""
-        if name.lower().endswith(".zip") and asset.get("browser_download_url"):
-            download_url = asset["browser_download_url"]
-            asset_name = name
-            break
-    if not download_url and data.get("zipball_url"):
+    download_url, asset_name = _pick_release_asset(data.get("assets"))
+    if not download_url and not is_frozen_app() and data.get("zipball_url"):
         download_url = data["zipball_url"]
         asset_name = f"{clean_repo.replace('/', '_')}_{tag_name or 'latest'}.zip"
 
@@ -135,18 +139,26 @@ def check_github_update(
     }
 
 
-def download_github_release_zip(
+def _pick_release_asset(assets) -> Tuple[str, str]:
+    """Choose the asset matching the running build (exe for frozen, zip for source)."""
+    wanted = ".exe" if is_frozen_app() else ".zip"
+    for asset in assets or []:
+        name = asset.get("name") or ""
+        if name.lower().endswith(wanted) and asset.get("browser_download_url"):
+            return asset["browser_download_url"], name
+    return "", ""
+
+
+def download_github_release_asset(
     download_url: str,
     asset_name: str,
     proxy: str = "",
     progress_cb=None,
     timeout: int = 60,
 ) -> Path:
-    """Download a release .zip into updates/ and return its local Path."""
+    """Download any release asset into updates/ and return its local Path."""
     UPDATES_DIR.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r'[<>:"/\\|?*]', "_", asset_name or "update.zip")
-    if not safe_name.lower().endswith(".zip"):
-        safe_name += ".zip"
+    safe_name = re.sub(r'[<>:"/\\|?*]', "_", asset_name or "update.bin")
     dest = UPDATES_DIR / safe_name
 
     proxies = {"http": proxy, "https": proxy} if proxy else None
@@ -167,6 +179,22 @@ def download_github_release_zip(
                 if progress_cb:
                     progress_cb(done, total)
     return dest
+
+
+def download_github_release_zip(
+    download_url: str,
+    asset_name: str,
+    proxy: str = "",
+    progress_cb=None,
+    timeout: int = 60,
+) -> Path:
+    """Download a release .zip into updates/ and return its local Path."""
+    name = asset_name or "update.zip"
+    if not name.lower().endswith(".zip"):
+        name += ".zip"
+    return download_github_release_asset(
+        download_url, name, proxy=proxy, progress_cb=progress_cb, timeout=timeout
+    )
 
 
 def list_pending_update_zips() -> List[Path]:
@@ -439,14 +467,9 @@ def list_github_releases(
 
         download_url = ""
         asset_name = ""
-        for asset in item.get("assets") or []:
-            name = asset.get("name") or ""
-            if name.lower().endswith(".zip") and asset.get("browser_download_url"):
-                download_url = asset["browser_download_url"]
-                asset_name = name
-                break
+        download_url, asset_name = _pick_release_asset(item.get("assets"))
         has_asset = bool(download_url)
-        if not download_url and item.get("zipball_url"):
+        if not download_url and not is_frozen_app() and item.get("zipball_url"):
             download_url = item["zipball_url"]
             asset_name = f"{clean_repo.replace('/', '_')}_{tag_name}.zip"
 
@@ -750,13 +773,95 @@ def apply_rollback_zip(zip_path: Path, log_cb=None):
     return summary, req_changed
 
 
+_PENDING_RELAUNCH_SCRIPT: Optional[Path] = None
+
+
+def stage_exe_update(new_exe_path: Path, log_cb=None) -> dict:
+    """Stage a downloaded .exe to replace the running frozen executable.
+
+    The actual file swap happens in a tiny batch script after this process
+    exits (Windows locks running executables), so the executable can update
+    itself without any external Python installation.
+    """
+    global _PENDING_RELAUNCH_SCRIPT
+
+    def log(msg: str):
+        if log_cb is not None:
+            log_cb(msg)
+
+    if not is_frozen_app():
+        raise RuntimeError("当前是源码运行模式，无法使用 exe 覆盖更新。")
+    target = Path(sys.executable).resolve()
+    source = Path(new_exe_path).resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"找不到新的程序文件：{source}")
+    if source == target:
+        raise RuntimeError("新版本文件与当前程序相同。")
+    UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+    staged = UPDATES_DIR / f"{target.stem}_pending{target.suffix}"
+    log("正在准备新版本程序文件…")
+    shutil.copyfile(source, staged)
+    try:
+        if source.parent.resolve() == UPDATES_DIR.resolve() and source.name.startswith(target.stem + "_v"):
+            source.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    script = UPDATES_DIR / "apply_update.cmd"
+    lines = [
+        "@echo off",
+        "setlocal",
+        f'cd /d "{target.parent}"',
+        f'set "TARGET={target}"',
+        f'set "SOURCE={staged}"',
+        "ping -n 2 127.0.0.1 >nul",
+        ":retry",
+        'copy /Y "%SOURCE%" "%TARGET%" >nul',
+        "if errorlevel 1 (",
+        "  timeout /t 1 /nobreak >nul",
+        "  goto retry",
+        ")",
+        'del "%SOURCE%" >nul 2>nul',
+        'start "" "%TARGET%"',
+        'del "%~f0" >nul 2>nul',
+    ]
+    script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    _PENDING_RELAUNCH_SCRIPT = script
+    log("新版本已就绪，退出后会自动替换当前程序并重新启动。")
+    return {
+        "new_version": "",
+        "updated_count": 1,
+        "created_count": 0,
+        "errors": [],
+        "method": "exe_replace",
+        "pending_exe": str(target),
+    }
+
+
 def restart_app(before_exit=None):
-    """Restart the current Python desktop application cleanly."""
+    """Restart the current application cleanly (source or packaged build)."""
+    global _PENDING_RELAUNCH_SCRIPT
     if before_exit is not None:
         try:
             before_exit()
         except Exception:
             pass
+    if is_frozen_app():
+        script = _PENDING_RELAUNCH_SCRIPT
+        _PENDING_RELAUNCH_SCRIPT = None
+        if script is not None and Path(script).is_file():
+            flags = 0
+            if sys.platform.startswith("win"):
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+                )
+            subprocess.Popen(
+                ["cmd", "/c", str(script)],
+                cwd=str(Path(script).parent),
+                creationflags=flags,
+                close_fds=True,
+            )
+        os._exit(0)
     main_script = str(APP_DIR / "main.py")
     subprocess.Popen([sys.executable, main_script], cwd=str(APP_DIR))
     sys.stdout.flush()

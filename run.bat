@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
 
-if not exist ".venv\Scripts\python.exe" (
+if not exist ".venv\Scripts\pythonw.exe" (
     echo [1/2] Creating virtual environment...
     python -m venv .venv
     if errorlevel 1 (
@@ -18,9 +18,6 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-echo Starting Pixiv Gallery App...
-".venv\Scripts\python.exe" main.py
-if errorlevel 1 (
-    echo App exited with an error.
-    pause
-)
+rem Launch with pythonw so no console window stays open alongside the app.
+start "" ".venv\Scripts\pythonw.exe" "%~dp0main.py"
+exit /b 0

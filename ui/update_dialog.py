@@ -26,10 +26,12 @@ from updater import (
     UPDATES_DIR,
     apply_update_zip,
     check_github_update,
-    download_github_release_zip,
+    download_github_release_asset,
     inspect_update_zip,
+    is_frozen_app,
     list_pending_update_zips,
     restart_app,
+    stage_exe_update,
 )
 from version import APP_VERSION, UPDATE_GITHUB_REPO
 
@@ -57,23 +59,32 @@ class _DownloadAndApplyThread(QThread):
     finished_ok = Signal(dict, bool)
     failed = Signal(str)
 
-    def __init__(self, download_url: str, asset_name: str, proxy: str = ""):
+    def __init__(self, download_url: str, asset_name: str, proxy: str = "", new_version: str = ""):
         super().__init__()
         self.download_url = download_url
         self.asset_name = asset_name
         self.proxy = proxy
+        self.new_version = new_version
 
     def run(self):
         try:
             self.log_msg.emit(f"正在下载更新包：{self.asset_name} …")
-            zip_path = download_github_release_zip(
+            target = download_github_release_asset(
                 self.download_url,
                 self.asset_name,
                 proxy=self.proxy,
                 progress_cb=lambda d, t: self.dl_progress.emit(d, t),
             )
+            if target.suffix.lower() == ".exe" and is_frozen_app():
+                self.log_msg.emit("下载完成，正在准备新版本程序文件…")
+                summary = stage_exe_update(target, log_cb=self.log_msg.emit)
+                summary["new_version"] = self.new_version
+                self.finished_ok.emit(summary, False)
+                return
+            if is_frozen_app():
+                raise RuntimeError("当前为打包版，但该版本没有提供 Windows 可执行文件更新包，请前往 Release 页面手动下载。")
             self.log_msg.emit("下载完成，开始自动备份并应用更新…")
-            summary, req_changed = apply_update_zip(zip_path, log_cb=self.log_msg.emit)
+            summary, req_changed = apply_update_zip(target, log_cb=self.log_msg.emit)
             self.finished_ok.emit(summary, req_changed)
         except Exception as e:
             self.failed.emit(str(e))
@@ -287,6 +298,7 @@ class UpdateDialog(GlassDialog):
             self._latest_info["download_url"],
             self._latest_info.get("asset_name") or f"update_v{ver}.zip",
             proxy=proxy,
+            new_version=ver,
         )
         self._worker = worker
         worker.log_msg.connect(self.log_view.appendPlainText)

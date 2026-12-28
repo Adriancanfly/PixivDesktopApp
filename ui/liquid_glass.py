@@ -19,6 +19,7 @@ fall back to an opaque surface using the same ambient colour tokens.
 """
 from __future__ import annotations
 
+import math
 import random
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
@@ -72,10 +73,52 @@ def _get_noise_tile() -> QPixmap:
     return _noise_tile
 
 
-def rounded_path(rect: QRectF, radius: float) -> QPainterPath:
+def rounded_path(rect: QRectF, radius: float, exponent: float = 4.2, steps: int = 22) -> QPainterPath:
+    """Continuous-curvature rounded rectangle (iOS-style squircle).
+
+    Standard circular arcs switch abruptly from a straight edge to a tight
+    curve, which reads as a hard "cut" at large radii.  A superellipse corner
+    eases the curvature in and out smoothly, giving the soft flowing corner
+    used by iOS 26 Liquid Glass.
+    """
     path = QPainterPath()
     r = max(0.0, min(float(radius), rect.width() / 2.0, rect.height() / 2.0))
-    path.addRoundedRect(rect, r, r)
+    if r <= 0.01:
+        path.addRect(rect)
+        return path
+    left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
+    power = 2.0 / max(2.0, float(exponent))
+
+    def emit(px: float, py: float, first: bool):
+        if first:
+            path.moveTo(px, py)
+        else:
+            path.lineTo(px, py)
+
+    def arc(cx, cy, fx, fy):
+        for i in range(steps + 1):
+            t = (math.pi / 2.0) * i / steps
+            emit(cx + fx(t), cy + fy(t), False)
+
+    # Clockwise from the top edge after the top-left corner.
+    path.moveTo(left + r, top)
+    # Top-right: (right-r, top) -> (right, top+r)
+    arc(right - r, top + r,
+        lambda t: r * (abs(math.sin(t)) ** power),
+        lambda t: -r * (abs(math.cos(t)) ** power))
+    # Bottom-right: (right, bottom-r) -> (right-r, bottom)
+    arc(right - r, bottom - r,
+        lambda t: r * (abs(math.cos(t)) ** power),
+        lambda t: r * (abs(math.sin(t)) ** power))
+    # Bottom-left: (left+r, bottom) -> (left, bottom-r)
+    arc(left + r, bottom - r,
+        lambda t: -r * (abs(math.sin(t)) ** power),
+        lambda t: r * (abs(math.cos(t)) ** power))
+    # Top-left: (left, top+r) -> (left+r, top)
+    arc(left + r, top + r,
+        lambda t: -r * (abs(math.cos(t)) ** power),
+        lambda t: -r * (abs(math.sin(t)) ** power))
+    path.closeSubpath()
     return path
 
 
@@ -188,7 +231,7 @@ def paint_liquid_glass(
     tile = _get_noise_tile()
     if not tile.isNull():
         painter.save()
-        painter.setOpacity(painter.opacity() * 0.5)
+        painter.setOpacity(painter.opacity() * 0.28)
         painter.drawTiledPixmap(rect.toRect(), tile)
         painter.restore()
 
@@ -204,31 +247,34 @@ def paint_liquid_glass(
     rim_grad.setColorAt(0.78, QColor(190, 225, 255, int(38 + 16 * hover)))
     rim_grad.setColorAt(1.0, QColor(255, 255, 255, int((rim_a * 0.74 + 24 * hover) * spec)))
     painter.setBrush(Qt.NoBrush)
-    painter.setPen(QPen(QBrush(rim_grad), 1.25))
+    painter.setPen(QPen(QBrush(rim_grad), 1.15))
     painter.drawPath(rim_path)
 
-    # Inner top highlight: thin light line just inside the rim.
-    inner_rect = rect.adjusted(1.6, 1.6, -1.6, -1.6)
-    inner_path = rounded_path(inner_rect, max(0.0, radius - 1.6))
+    # Soft inner glow band: a blurred-looking light wash at the top and a
+    # gentle shade at the bottom instead of a second hard concentric line.
+    inner_rect = rect.adjusted(1.9, 1.9, -1.9, -1.9)
+    inner_path = rounded_path(inner_rect, max(0.0, radius - 1.9))
     inner_grad = QLinearGradient(inner_rect.topLeft(), inner_rect.bottomLeft())
-    inner_grad.setColorAt(0.0, QColor(255, 255, 255, int((86 + 30 * hover) * spec)))
-    inner_grad.setColorAt(0.28, QColor(255, 255, 255, 0))
-    inner_grad.setColorAt(0.78, QColor(0, 0, 0, 0))
-    inner_grad.setColorAt(1.0, QColor(0, 0, 0, 54))
-    painter.setPen(QPen(QBrush(inner_grad), 1.0))
+    inner_grad.setColorAt(0.0, QColor(255, 255, 255, int((40 + 22 * hover) * spec)))
+    inner_grad.setColorAt(0.22, QColor(255, 255, 255, int(12 * spec)))
+    inner_grad.setColorAt(0.62, QColor(255, 255, 255, 0))
+    inner_grad.setColorAt(1.0, QColor(0, 0, 0, 36))
+    painter.setPen(QPen(QBrush(inner_grad), 2.1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     painter.drawPath(inner_path)
 
-    # Focused, sharp glint near the top-left corner.
-    glint_rect = rect.adjusted(2.0, 2.0, -2.0, -2.0)
-    glint = QLinearGradient(glint_rect.topLeft(), glint_rect.topLeft() + QPointF(rect.width() * 0.36, 0))
-    glint.setColorAt(0.0, QColor(255, 255, 255, int((150 + 40 * hover) * spec)))
-    glint.setColorAt(0.55, QColor(255, 255, 255, int(36 * spec)))
-    glint.setColorAt(1.0, QColor(255, 255, 255, 0))
-    painter.setPen(QPen(QBrush(glint), 1.5, Qt.SolidLine, Qt.RoundCap))
-    painter.drawLine(
-        QPointF(glint_rect.left() + radius * 0.72, glint_rect.top() + 1.2),
-        QPointF(glint_rect.left() + rect.width() * 0.4, glint_rect.top() + 1.2),
-    )
+    # Top specular streak: fades in and out smoothly, never stops abruptly.
+    if rect.width() > radius * 3:
+        y = rect.top() + 1.55
+        x0 = rect.left() + radius * 1.05
+        x1 = min(rect.right() - radius * 1.05, x0 + rect.width() * 0.46)
+        if x1 - x0 > 8:
+            glint = QLinearGradient(x0, y, x1, y)
+            glint.setColorAt(0.0, QColor(255, 255, 255, 0))
+            glint.setColorAt(0.16, QColor(255, 255, 255, int((138 + 40 * hover) * spec)))
+            glint.setColorAt(0.55, QColor(255, 255, 255, int((52 + 20 * hover) * spec)))
+            glint.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.setPen(QPen(QBrush(glint), 1.4, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(QPointF(x0, y), QPointF(x1, y))
 
     painter.restore()
 

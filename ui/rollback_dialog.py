@@ -4,6 +4,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import webbrowser
+import re
 from pathlib import Path
 from typing import List, Optional
 
@@ -30,12 +31,14 @@ from updater import (
     BACKUPS_DIR,
     UPDATES_DIR,
     apply_rollback_zip,
-    download_github_release_zip,
+    download_github_release_asset,
     inspect_update_zip,
+    is_frozen_app,
     list_backups,
     list_github_releases,
     restart_app,
     rollback_from_backup,
+    stage_exe_update,
 )
 from version import APP_VERSION, UPDATE_GITHUB_REPO
 
@@ -111,13 +114,19 @@ class _ApplyRollbackZipThread(QThread):
             target = self.zip_path
             if target is None:
                 self.log_msg.emit(f"正在下载历史版本：{self.asset_name} …")
-                target = download_github_release_zip(
+                target = download_github_release_asset(
                     self.download_url,
                     self.asset_name,
                     proxy=self.proxy,
                     progress_cb=lambda d, t: self.dl_progress.emit(d, t),
                 )
                 self.log_msg.emit("下载完成，开始备份当前版本并回退…")
+            if target.suffix.lower() == ".exe" and is_frozen_app():
+                summary = stage_exe_update(target, log_cb=self.log_msg.emit)
+                match = re.search(r"v?(\d+\.\d+(?:\.\d+)?)", self.asset_name or "")
+                summary["to_version"] = match.group(1) if match else ""
+                self.finished_ok.emit(summary)
+                return
             summary, _req_changed = apply_rollback_zip(target, log_cb=self.log_msg.emit)
             self.finished_ok.emit(summary)
         except Exception as e:

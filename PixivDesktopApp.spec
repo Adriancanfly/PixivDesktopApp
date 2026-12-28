@@ -1,0 +1,112 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller build recipe: single-file windowed Windows executable.
+
+Build from the repository root:
+    python -m PyInstaller --noconfirm --clean PixivDesktopApp.spec
+The output is dist/PixivDesktopApp.exe with Python, PySide6, Pillow and all
+other dependencies bundled; user data is stored next to the executable.
+"""
+from PyInstaller.utils.hooks import collect_all
+
+datas = [("assets/app.ico", "assets")]
+binaries = []
+hiddenimports = [
+    "pixivpy3",
+    "cloudscraper",
+    "socks",
+    "requests",
+    "PIL",
+    "PIL.ImageFilter",
+    "PIL.ImageOps",
+    "PIL.ImageDraw",
+    "PySide6.QtSvg",
+]
+for package in ("pixivpy3",):
+    pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
+    datas += pkg_datas
+    binaries += pkg_binaries
+    hiddenimports += pkg_hidden
+
+excludes = [
+    "tkinter",
+    "unittest",
+    "pydoc",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebEngineQuick",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtQuick3D",
+    "PySide6.Qt3DCore",
+    "PySide6.Qt3DRender",
+    "PySide6.Qt3DInput",
+    "PySide6.Qt3DLogic",
+    "PySide6.Qt3DExtras",
+    "PySide6.Qt3DAnimation",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.QtSql",
+    "PySide6.QtTest",
+    "PySide6.QtDesigner",
+    "PySide6.QtHelp",
+    "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets",
+    "PySide6.QtCharts",
+    "PySide6.QtDataVisualization",
+    "PySide6.QtGraphs",
+    "PySide6.QtPositioning",
+    "PySide6.QtLocation",
+    "PySide6.QtSensors",
+    "PySide6.QtSerialPort",
+    "PySide6.QtWebSockets",
+    "PySide6.QtWebChannel",
+    "PySide6.QtBluetooth",
+    "PySide6.QtNfc",
+    "PySide6.QtRemoteObjects",
+    "PySide6.QtScxml",
+    "PySide6.QtStateMachine",
+    "PySide6.QtNetworkAuth",
+    "PySide6.QtHttpServer",
+    "PySide6.QtSpatialAudio",
+    "PySide6.QtTextToSpeech",
+]
+
+a = Analysis(
+    ["main.py"],
+    pathex=[],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+    optimize=0,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="PixivDesktopApp",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon="assets/app.ico",
+)
