@@ -279,7 +279,7 @@ providers/
 - 各 Provider 可实现 `create_login_dialog(account_config, parent)`，返回带有 `logged_in(dict)` 信号的对话框。登录凭证通过传入的配置对象保存；需要用户名密码的 booru 站点可直接复用 `ui/booru_login_dialog.py`。
 - 支持自动恢复登录的 Provider 可实现 `create_restore_worker(account_config)`，返回带有 `finished_ok(dict)` 和 `failed(str)` 信号的未启动线程。公开作品和画师链接可分别通过 `work_url` 和 `artist_url` 提供。
 - 通过 `get_feed_modes()` / `get_ranking_modes()` 声明站点支持的浏览模式，通过 `supports_*` 能力标志控制界面控件显示（如收藏、关注、标签同步、自动下载、标签更新、匿名浏览等）。
-- Pixiv 保留原有配置字段。其他站点的账号设置保存在 `source_accounts` 下，代理设置共用。数据库已按 `source` 维度隔离，本地资料库与大图查看器按当前站点过滤；自动下载与占位图修复目前仍仅 Pixiv 可用。
+- Pixiv 保留原有配置字段。其他站点的账号设置保存在 `source_accounts` 下，代理设置共用。数据库已按 `source` 维度隔离；本地资料库默认显示全部站点，并提供来源筛选；画师筛选按统一作者键跨站聚合；大图查看器按作品所属来源选择对应 Provider；侧栏站点切换只影响在线浏览/自动下载。自动下载与占位图修复目前仍仅 Pixiv 可用。
 
 ## 本地数据目录
 
