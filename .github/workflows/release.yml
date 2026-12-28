@@ -28,23 +28,11 @@ jobs:
       - name: Build Windows executable
         run: python -m PyInstaller --noconfirm --clean PixivDesktopApp.spec
 
-      - name: Rename executable and write checksum
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $name = "PixivDesktopApp_${tag}_win64.exe"
-          Copy-Item "dist/PixivDesktopApp.exe" "dist/$name"
-          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name" | Set-Content -Encoding ascii "dist/$name.sha256"
-          Get-ChildItem dist | Format-Table Name, Length
-
       - name: Upload Windows executable artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-exe
-          path: |
-            dist/PixivDesktopApp_*_win64.exe
-            dist/PixivDesktopApp_*_win64.exe.sha256
+          path: dist/PixivDesktopApp.exe
 
   package-and-release:
     needs: build-windows-exe
@@ -94,6 +82,9 @@ jobs:
             --exclude='.env' \
             --exclude='*.env' \
             ./ "dist/${PKG_DIR}/"
+          # Ship the packaged executable inside the single release archive so
+          # users can unzip and double-click PixivDesktopApp.exe directly.
+          cp "dist/PixivDesktopApp.exe" "dist/${PKG_DIR}/PixivDesktopApp.exe"
           (cd dist && zip -r "${ZIP_NAME}" "${PKG_DIR}")
           (cd dist && sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
           ls -lh dist/
@@ -105,5 +96,3 @@ jobs:
           files: |
             dist/PixivDesktopApp_*.zip
             dist/PixivDesktopApp_*.zip.sha256
-            dist/PixivDesktopApp_*_win64.exe
-            dist/PixivDesktopApp_*_win64.exe.sha256

@@ -1,17 +1,16 @@
-## v1.18.1 更新内容
+## v1.18.2 更新内容
 
-### 液态玻璃细节修复
-- 液态玻璃面板与对话框改用连续曲率圆角（iOS 风格 squircle），修复大圆角处过渡生硬、像被截断的问题
-- 柔化玻璃边缘高光：移除紧贴描边的第二条硬轮廓线，改为柔和内发光带；顶部高光条改为两端渐隐；降低颗粒噪点强度
-- 输入框、下拉框等控件调亮并提高通透度，在浅色或明亮背景图片上不再呈现生硬的深色色块
+### 修复「软件更新」点击无反应
+- 修复 `ui/update_dialog.py` 缺少 `QVBoxLayout` 导入导致打开软件更新弹窗时抛出 `NameError` 的问题（v1.17.0 ~ v1.18.1 均受影响）
+- 现在点击侧栏「软件更新」可以正常打开弹窗、检查新版本、查看更新说明并一键更新
 
-### 新增 Windows 单文件 exe
-- 新增 PyInstaller 打包配置（`PixivDesktopApp.spec`）与应用图标（`assets/app.ico`）
-- Release 新增 `PixivDesktopApp_v1.18.1_win64.exe`：已内置 Python、PySide6、Pillow、pixivpy3、requests 等全部运行依赖，下载后双击即可运行，**无需安装 Python 或任何依赖**
-- 打包版以无控制台窗口模式启动，不再弹出命令行黑框
-- 打包版的配置、数据库、下载与缓存数据保存在 exe 同目录的 `data/`、`downloads/` 中，替换 exe 不会丢失数据
-- 打包版内置自更新与线上回退支持：自动下载新版 exe，退出后替换自身并重新启动
-- 源码运行 `run.bat` 改为使用 `pythonw` 启动，同样不再保留命令行窗口
-- GitHub Actions 发版流程新增 Windows 可执行文件自动构建，后续版本会同时发布 exe 与源码 zip
+### 发布方式调整：只需一个压缩包
+- Release 不再单独附带 `.exe` 附件，仅发布一个 `PixivDesktopApp_vX.Y.Z.zip`（及 `.sha256` 校验文件）
+- 压缩包内已包含 `PixivDesktopApp.exe`：解压后直接双击根目录的 **`PixivDesktopApp.exe`** 即可启动，无需运行 `.bat`、不会出现命令行窗口，也无需安装 Python 或任何依赖
+- 压缩包同时保留源码文件，仍可使用 `run.bat` 以源码方式运行
 
-**完整变更对比 / Full Changelog**: https://github.com/Adriancanfly/PixivDesktopApp/compare/v1.18.0...v1.18.1
+### 更新与回退适配
+- 打包版（exe）在线更新与线上回退改为从同一个发布压缩包中提取新版 `PixivDesktopApp.exe`，退出后自动替换并重启，无需单独的 exe 发布附件
+- 源码版在线更新会自动跳过压缩包内的 exe 文件，只更新程序源码
+
+**完整变更对比 / Full Changelog**: https://github.com/Adriancanfly/PixivDesktopApp/compare/v1.18.1...v1.18.2

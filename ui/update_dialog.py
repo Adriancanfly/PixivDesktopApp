@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QVBoxLayout,
 )
 
 from ui import theme
@@ -27,6 +28,7 @@ from updater import (
     apply_update_zip,
     check_github_update,
     download_github_release_asset,
+    extract_exe_from_zip,
     inspect_update_zip,
     is_frozen_app,
     list_pending_update_zips,
@@ -75,14 +77,17 @@ class _DownloadAndApplyThread(QThread):
                 proxy=self.proxy,
                 progress_cb=lambda d, t: self.dl_progress.emit(d, t),
             )
-            if target.suffix.lower() == ".exe" and is_frozen_app():
-                self.log_msg.emit("下载完成，正在准备新版本程序文件…")
-                summary = stage_exe_update(target, log_cb=self.log_msg.emit)
+            if is_frozen_app():
+                self.log_msg.emit("下载完成，正在从压缩包中提取新版本程序文件…")
+                exe_path = extract_exe_from_zip(target)
+                summary = stage_exe_update(exe_path, log_cb=self.log_msg.emit)
                 summary["new_version"] = self.new_version
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 self.finished_ok.emit(summary, False)
                 return
-            if is_frozen_app():
-                raise RuntimeError("当前为打包版，但该版本没有提供 Windows 可执行文件更新包，请前往 Release 页面手动下载。")
             self.log_msg.emit("下载完成，开始自动备份并应用更新…")
             summary, req_changed = apply_update_zip(target, log_cb=self.log_msg.emit)
             self.finished_ok.emit(summary, req_changed)

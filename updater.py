@@ -140,11 +140,10 @@ def check_github_update(
 
 
 def _pick_release_asset(assets) -> Tuple[str, str]:
-    """Choose the asset matching the running build (exe for frozen, zip for source)."""
-    wanted = ".exe" if is_frozen_app() else ".zip"
+    """Pick the single release archive asset (it contains both source and the exe)."""
     for asset in assets or []:
         name = asset.get("name") or ""
-        if name.lower().endswith(wanted) and asset.get("browser_download_url"):
+        if name.lower().endswith(".zip") and asset.get("browser_download_url"):
             return asset["browser_download_url"], name
     return "", ""
 
@@ -195,6 +194,31 @@ def download_github_release_zip(
     return download_github_release_asset(
         download_url, name, proxy=proxy, progress_cb=progress_cb, timeout=timeout
     )
+
+
+def extract_exe_from_zip(zip_path: Path, dest_dir: Optional[Path] = None) -> Path:
+    """Extract the bundled PixivDesktopApp.exe from a release archive."""
+    zip_path = Path(zip_path)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        candidates = []
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            base = info.filename.replace("\\", "/").rsplit("/", 1)[-1]
+            if base.lower().endswith(".exe"):
+                candidates.append((base, info))
+        if not candidates:
+            raise RuntimeError("该压缩包中不包含可执行文件（PixivDesktopApp.exe）。")
+        chosen = next(
+            (item for item in candidates if item[0].lower() == "pixivdesktopapp.exe"),
+            candidates[0],
+        )
+        target_dir = Path(dest_dir) if dest_dir is not None else UPDATES_DIR
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / chosen[0]
+        with zf.open(chosen[1], "r") as src, open(target, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+    return target
 
 
 def list_pending_update_zips() -> List[Path]:
@@ -341,7 +365,11 @@ def apply_update_zip(
             if ".." in rel_path.parts or rel_path.is_absolute():
                 skipped_files.append(rel)
                 continue
-            if rel_path.parts[0] in PROTECTED_TOP_DIRS or rel_path.suffix.lower() in PROTECTED_EXTS:
+            if (
+                rel_path.parts[0] in PROTECTED_TOP_DIRS
+                or rel_path.suffix.lower() in PROTECTED_EXTS
+                or (not is_frozen_app() and rel_path.suffix.lower() == ".exe")
+            ):
                 skipped_files.append(rel)
                 continue
 
