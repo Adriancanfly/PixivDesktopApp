@@ -22,6 +22,7 @@ hiddenimports = [
     "PIL.ImageFilter",
     "PIL.ImageOps",
     "PIL.ImageDraw",
+    "numpy",
     "PySide6.QtSvg",
     "ui.booru_login_dialog",
     "ui.blacklist_dialog",
