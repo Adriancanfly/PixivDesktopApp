@@ -25,6 +25,7 @@ from ui import theme
 from ui.artwork_label import ArtworkLabel
 from ui.dialogs import ask, error, info, success
 from ui.image_viewer import ImageViewerDialog
+from ui.liquid_glass import LiquidGlassPanel
 from ui.music_icons import music_icon
 from workers import UpdateTagsWorker
 
@@ -81,13 +82,14 @@ class _LocalThumbTask(QRunnable):
             return
 
 
-class LocalIllustCard(QFrame):
+class LocalIllustCard(LiquidGlassPanel):
     clicked = Signal(int)
 
     def __init__(self, illust: dict, cached_pixmap: Optional[QPixmap] = None, parent=None):
-        super().__init__(parent)
+        super().__init__(
+            parent, radius=18, tone="card", blur=14, hoverable=True, object_name="card"
+        )
         self.illust_id = illust["illust_id"]
-        self.setObjectName("card")
         self.setFixedSize(218, 286)
         self.setCursor(Qt.PointingHandCursor)
 
@@ -218,14 +220,20 @@ class LocalGalleryWidget(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 4)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
 
-        # Top toolbar
-        toolbar = QHBoxLayout()
+        # Top toolbar inside a floating glass bar
+        toolbar_panel = LiquidGlassPanel(
+            self, radius=18, tone="toolbar", blur=18, object_name="toolbarPanel"
+        )
+        toolbar = QHBoxLayout(toolbar_panel)
+        toolbar.setContentsMargins(12, 10, 12, 10)
         toolbar.setSpacing(8)
 
         self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("searchField")
+        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setPlaceholderText("搜索标题、画师、ID 或标签…")
         self.search_edit.returnPressed.connect(lambda: self.refresh_gallery(reset_page=True))
         toolbar.addWidget(self.search_edit, 2)
@@ -269,7 +277,7 @@ class LocalGalleryWidget(QWidget):
         self.update_tags_btn.clicked.connect(self.start_update_tags)
         toolbar.addWidget(self.update_tags_btn)
 
-        root.addLayout(toolbar)
+        root.addWidget(toolbar_panel)
 
         # Stats & active tag chips row
         self.info_row = QHBoxLayout()
@@ -290,12 +298,13 @@ class LocalGalleryWidget(QWidget):
         # Splitter: Left tags panel + Right thumbnail grid
         splitter = QSplitter(Qt.Horizontal)
 
-        tag_panel = QFrame()
-        tag_panel.setObjectName("localTagPanel")
-        tag_panel.setFixedWidth(236)
+        tag_panel = LiquidGlassPanel(
+            splitter, radius=20, tone="panel", blur=18, object_name="localTagPanel"
+        )
+        tag_panel.setFixedWidth(244)
         tag_layout = QVBoxLayout(tag_panel)
-        tag_layout.setContentsMargins(12, 12, 12, 12)
-        tag_layout.setSpacing(8)
+        tag_layout.setContentsMargins(14, 14, 14, 14)
+        tag_layout.setSpacing(9)
 
         tag_header = QLabel("标签筛选")
         tag_header.setProperty("role", "section")
@@ -312,7 +321,10 @@ class LocalGalleryWidget(QWidget):
         tag_layout.addWidget(self.tag_search_edit)
 
         self.tag_list = QListWidget()
+        self.tag_list.setObjectName("tagList")
         self.tag_list.setSelectionMode(QListWidget.NoSelection)
+        self.tag_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tag_list.setTextElideMode(Qt.ElideRight)
         self.tag_list.itemClicked.connect(self._on_tag_item_clicked)
         tag_layout.addWidget(self.tag_list, 1)
 
@@ -328,7 +340,7 @@ class LocalGalleryWidget(QWidget):
         self.scroll.setWidgetResizable(True)
         self.grid_container = QWidget()
         self.grid_layout = QGridLayout(self.grid_container)
-        self.grid_layout.setSpacing(12)
+        self.grid_layout.setSpacing(14)
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.scroll.setWidget(self.grid_container)
         self.grid_container.setAutoFillBackground(False)

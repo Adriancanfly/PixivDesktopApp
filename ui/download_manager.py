@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.dialogs import ask, error, info
+from ui.liquid_glass import LiquidGlassPanel
 from workers import (
     AutoDownloadBookmarksWorker,
     AutoDownloadFollowingWorker,
@@ -61,14 +62,15 @@ class DownloadManagerWidget(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 4)
-        root.setSpacing(12)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
 
-        intro = QFrame()
-        intro.setObjectName("panel")
+        intro = LiquidGlassPanel(
+            self, radius=22, tone="hero", blur=20, object_name="introPanel"
+        )
         intro_layout = QVBoxLayout(intro)
-        intro_layout.setContentsMargins(18, 14, 18, 14)
-        intro_layout.setSpacing(8)
+        intro_layout.setContentsMargins(22, 18, 22, 18)
+        intro_layout.setSpacing(10)
 
         title = QLabel("自动下载关注画师与我的收藏")
         title.setProperty("role", "title")
@@ -83,7 +85,7 @@ class DownloadManagerWidget(QWidget):
         intro_layout.addWidget(desc)
 
         opts = QHBoxLayout()
-        opts.setSpacing(16)
+        opts.setSpacing(18)
         self.priv_cb = QCheckBox("包含私密关注的画师")
         self.priv_cb.setChecked(bool(self.config.get("include_private_following", True)))
         opts.addWidget(self.priv_cb)
@@ -104,6 +106,7 @@ class DownloadManagerWidget(QWidget):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
+        btn_row.setContentsMargins(2, 0, 2, 0)
         self.start_btn = QPushButton("开始自动下载全部关注画师")
         self.start_btn.setObjectName("primaryBtn")
         self.start_btn.clicked.connect(self.start_sync)
@@ -135,14 +138,24 @@ class DownloadManagerWidget(QWidget):
         root.addLayout(btn_row)
 
         self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("taskProgress")
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("等待开始…")
+        self.progress_bar.setMinimumHeight(18)
         root.addWidget(self.progress_bar)
 
+        log_panel = LiquidGlassPanel(
+            self, radius=18, tone="panel", blur=18, object_name="logPanel"
+        )
+        log_layout = QVBoxLayout(log_panel)
+        log_layout.setContentsMargins(10, 10, 10, 10)
+        log_layout.setSpacing(0)
         self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("logConsole")
         self.log_view.setReadOnly(True)
         self.log_view.setPlaceholderText("同步日志将显示在这里…")
-        root.addWidget(self.log_view, 1)
+        log_layout.addWidget(self.log_view, 1)
+        root.addWidget(log_panel, 1)
 
     def _set_running_ui(self, running: bool):
         self.start_btn.setEnabled(not running)

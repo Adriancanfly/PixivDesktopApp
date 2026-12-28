@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from ui import theme
 from ui.artwork_label import ArtworkLabel
 from ui.dialogs import error, info
+from ui.liquid_glass import LiquidGlassPanel
 from ui.online_viewer import OnlineImageViewerDialog
 from workers import (
     ArtistAvatarWorker,
@@ -43,14 +44,15 @@ def _split_tag_tokens(raw: str) -> List[str]:
     return [tok.strip() for tok in re.split(r"[,，\s]+", raw or "") if tok.strip()]
 
 
-class ArtistCard(QFrame):
+class ArtistCard(LiquidGlassPanel):
     clicked = Signal(int, str)
 
     def __init__(self, artist: dict, parent=None):
-        super().__init__(parent)
+        super().__init__(
+            parent, radius=18, tone="card", blur=14, hoverable=True, object_name="card"
+        )
         self.artist_id = artist["artist_id"]
         self.artist_name = artist.get("name", "")
-        self.setObjectName("card")
         self.setFixedSize(210, 96)
         self.setCursor(Qt.PointingHandCursor)
 
@@ -92,7 +94,7 @@ class ArtistCard(QFrame):
         super().mousePressEvent(event)
 
 
-class OnlineIllustCard(QFrame):
+class OnlineIllustCard(LiquidGlassPanel):
     download_clicked = Signal(dict)
     artist_clicked = Signal(int, str)
     preview_clicked = Signal(dict)
@@ -100,11 +102,12 @@ class OnlineIllustCard(QFrame):
     open_folder_clicked = Signal(int)
 
     def __init__(self, illust: dict, already_saved: bool = False, cached_thumb: str = "", parent=None, provider=None):
-        super().__init__(parent)
+        super().__init__(
+            parent, radius=18, tone="card", blur=14, hoverable=True, object_name="card"
+        )
         self.illust = illust
         self.illust_id = illust["illust_id"]
         self.is_bookmarked = bool(illust.get("is_bookmarked", False))
-        self.setObjectName("card")
         self.setFixedSize(222, 318)
 
         layout = QVBoxLayout(self)
@@ -335,8 +338,8 @@ class OnlineBrowserWidget(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(8)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
 
         # Row 1: Navigation bar (Back + Site + Browse Mode + Ranking + Refresh)
         nav_bar = QHBoxLayout()
@@ -376,13 +379,14 @@ class OnlineBrowserWidget(QWidget):
         self.go_btn = QPushButton("刷新")
         self.go_btn.clicked.connect(lambda: self.load_feed(reset=True))
         nav_bar.addWidget(self.go_btn)
-        root.addLayout(nav_bar)
 
         # Row 2: Independent Tag / Keyword Search bar
         search_bar = QHBoxLayout()
         search_bar.setSpacing(8)
 
         self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("searchField")
+        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setPlaceholderText("搜索标签或关键词，按回车搜索")
         self.search_edit.returnPressed.connect(self._do_search)
         search_bar.addWidget(self.search_edit, 1)
@@ -396,13 +400,23 @@ class OnlineBrowserWidget(QWidget):
         self.tag_picker_btn.setCheckable(True)
         self.tag_picker_btn.toggled.connect(self._toggle_tag_panel)
         search_bar.addWidget(self.tag_picker_btn)
-        root.addLayout(search_bar)
+
+        toolbar_panel = LiquidGlassPanel(
+            self, radius=20, tone="toolbar", blur=18, object_name="onlineToolbar"
+        )
+        toolbar_layout = QVBoxLayout(toolbar_panel)
+        toolbar_layout.setContentsMargins(14, 12, 14, 12)
+        toolbar_layout.setSpacing(10)
+        toolbar_layout.addLayout(nav_bar)
+        toolbar_layout.addLayout(search_bar)
+        root.addWidget(toolbar_panel)
 
         # Row 3: Include & Exclude Tag Filter bar (applies to ALL artwork modes + Artist page)
-        self.filter_bar = QFrame()
-        self.filter_bar.setObjectName("onlineFilterBar")
+        self.filter_bar = LiquidGlassPanel(
+            self, radius=18, tone="panel", blur=18, object_name="onlineFilterBar"
+        )
         fb_layout = QHBoxLayout(self.filter_bar)
-        fb_layout.setContentsMargins(8, 6, 8, 6)
+        fb_layout.setContentsMargins(12, 8, 12, 8)
         fb_layout.setSpacing(8)
 
         inc_lbl = QLabel("包含标签：")
@@ -428,12 +442,13 @@ class OnlineBrowserWidget(QWidget):
         root.addWidget(self.filter_bar)
 
         # Collapsible Favorite Tags Panel (sorted by frequency, default top 10)
-        self.tag_panel = QFrame()
-        self.tag_panel.setObjectName("onlineTagPanel")
+        self.tag_panel = LiquidGlassPanel(
+            self, radius=18, tone="panel", blur=18, object_name="onlineTagPanel"
+        )
         self.tag_panel.setVisible(False)
         tp_layout = QVBoxLayout(self.tag_panel)
-        tp_layout.setContentsMargins(10, 8, 10, 8)
-        tp_layout.setSpacing(6)
+        tp_layout.setContentsMargins(12, 10, 12, 10)
+        tp_layout.setSpacing(8)
 
         tp_head = QHBoxLayout()
         self.fav_sync_lbl = QLabel("来自线上收藏缓存（增量同步，避免重复全量抓取）")
@@ -478,11 +493,12 @@ class OnlineBrowserWidget(QWidget):
         root.addWidget(self.tag_panel)
 
         # Centered Artist Homepage Header Banner (shown only in 'artist' mode)
-        self.artist_header = QFrame()
-        self.artist_header.setObjectName("onlineArtistHeader")
+        self.artist_header = LiquidGlassPanel(
+            self, radius=20, tone="hero", blur=18, object_name="onlineArtistHeader"
+        )
         self.artist_header.setVisible(False)
         ah_outer = QHBoxLayout(self.artist_header)
-        ah_outer.setContentsMargins(16, 10, 16, 10)
+        ah_outer.setContentsMargins(18, 12, 18, 12)
         ah_outer.addStretch()
 
         self.artist_avatar_lbl = QLabel("头像")
@@ -539,13 +555,14 @@ class OnlineBrowserWidget(QWidget):
 
         self.hint_label = QLabel("选择浏览模式或输入关键词开始探索。登录入口位于左侧账号菜单。")
         self.hint_label.setProperty("role", "muted")
+        self.hint_label.setContentsMargins(4, 0, 4, 0)
         root.addWidget(self.hint_label)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.grid_container = QWidget()
         self.grid_layout = QGridLayout(self.grid_container)
-        self.grid_layout.setSpacing(12)
+        self.grid_layout.setSpacing(14)
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.scroll.setWidget(self.grid_container)
         self.grid_container.setAutoFillBackground(False)

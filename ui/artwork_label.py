@@ -21,7 +21,7 @@ class ArtworkLabel(QLabel):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         clip = QPainterPath()
-        clip.addRoundedRect(QRectF(self.rect()), 10, 10)
+        clip.addRoundedRect(QRectF(self.rect()).adjusted(0, 0, -0.5, -0.5), 12, 12)
         painter.setClipPath(clip)
         size = self.artwork.deviceIndependentSize()
         pos = QPointF((self.width() - size.width()) / 2, (self.height() - size.height()) / 2)

@@ -2,7 +2,7 @@ from pathlib import Path
 
 from PIL import Image
 from PySide6.QtCore import QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QColorDialog, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QVBoxLayout, QWidget,
@@ -12,6 +12,7 @@ from ui import theme
 from ui.background import BackgroundRenderer, background_path, store_background
 from ui.dialogs import warn
 from ui.glass import GlassDialog
+from ui.liquid_glass import paint_liquid_glass
 
 
 APPEARANCE_DEFAULTS = {
@@ -37,17 +38,38 @@ class BackgroundPreview(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        self.renderer.paint(painter, self.rect())
-        panel = QRectF(14, 14, min(130, self.width() / 3), self.height() - 28)
-        painter.setPen(Qt.NoPen)
-        fill = QColor(*theme.surface_rgb(0.45))
-        fill.setAlpha(150 if self.glass else 255)
-        painter.setBrush(fill)
-        painter.drawRoundedRect(panel, 14, 14)
-        painter.setPen(QColor(255, 255, 255, 40))
-        painter.drawRoundedRect(panel.adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        # Render the background to an offscreen buffer so the glass samples can
+        # be painted with a genuine refracted/frosted backdrop.
+        image = QImage(self.size(), QImage.Format_RGB32)
+        image.fill(QColor("#000000"))
+        bg_painter = QPainter(image)
+        self.renderer.paint(bg_painter, QRectF(0, 0, self.width(), self.height()))
+        bg_painter.end()
+        backdrop = QPixmap.fromImage(image)
+        painter.drawPixmap(self.rect(), backdrop)
+        panel = QRectF(14, 14, min(150, self.width() / 3), self.height() - 28)
+        paint_liquid_glass(
+            painter, panel, 18, backdrop=backdrop.copy(panel.toRect()),
+            tone="sidebar", glass=bool(self.glass),
+        )
         painter.setPen(QColor(theme.TEXT))
         painter.drawText(panel, Qt.AlignCenter, "侧栏")
+        # A small floating "card" and pill to preview the material hierarchy.
+        card = QRectF(panel.right() + 16, 26, min(170, self.width() - panel.width() - 60), 62)
+        paint_liquid_glass(
+            painter, card, 16, backdrop=backdrop.copy(card.toRect()),
+            tone="card", glass=bool(self.glass),
+        )
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(card.adjusted(14, 0, -10, 0), Qt.AlignVCenter | Qt.AlignLeft, "作品卡片")
+        pill = QRectF(card.left(), card.bottom() + 14, 112, 34)
+        paint_liquid_glass(
+            painter, pill, 17, backdrop=backdrop.copy(pill.toRect()),
+            tone="toolbar", glass=bool(self.glass),
+        )
+        painter.setPen(QColor(theme.TEXT_SECONDARY))
+        painter.drawText(pill, Qt.AlignCenter, "液态玻璃")
 
 
 class AppearanceDialog(GlassDialog):

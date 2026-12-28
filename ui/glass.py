@@ -12,9 +12,10 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
+from .liquid_glass import paint_liquid_glass
 from .music_icons import music_icon
 
-RADIUS = 18
+RADIUS = 24
 
 
 def _blur_pixmap(pixmap: QPixmap, radius: float) -> QPixmap:
@@ -212,31 +213,23 @@ class GlassDialog(QDialog):
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         radius = float(RADIUS)
-        path = QPainterPath()
-        path.addRoundedRect(rect, radius, radius)
-        painter.setClipPath(path)
         glass_on = theme.is_glass_enabled()
-
-        if glass_on and not self._blur_pixmap.isNull():
-            painter.drawPixmap(self.rect(), self._blur_pixmap)
-            tint = QColor(*theme.surface_rgb(0.40))
-            tint.setAlpha(176)
-            painter.fillRect(self.rect(), tint)
-        else:
-            base = QColor(*theme.mix(theme.ambient_rgb(), (18, 19, 25), 0.70))
-            base.setAlpha(238 if glass_on else 255)
-            painter.fillRect(self.rect(), base)
-
-        painter.setClipping(False)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 42 if glass_on else 24), 1))
-        painter.drawPath(path)
-
-        inner = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
-        inner_path = QPainterPath()
-        inner_path.addRoundedRect(inner, radius - 1.5, radius - 1.5)
-        sheen = QLinearGradient(0, 0, 0, min(120.0, float(self.height())))
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 30 if glass_on else 14))
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.setPen(QPen(sheen, 1))
-        painter.drawPath(inner_path)
+        backdrop = self._blur_pixmap if (glass_on and not self._blur_pixmap.isNull()) else None
+        if not glass_on:
+            base = QColor(*theme.mix(theme.ambient_rgb(), (18, 19, 25), 0.78))
+            base.setAlpha(252)
+            path = QPainterPath()
+            path.addRoundedRect(rect, radius, radius)
+            painter.fillPath(path, base)
+            painter.setPen(QPen(QColor(255, 255, 255, 26), 1))
+            painter.drawPath(path)
+            return
+        paint_liquid_glass(
+            painter,
+            rect,
+            radius,
+            backdrop=backdrop,
+            tone="dialog",
+            hover=0.0,
+        )
+        painter.end()

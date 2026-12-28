@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QToolButton, QVBoxLayout,
 )
 
+from .liquid_glass import LiquidGlassPanel
 from .music_icons import music_icon
 
 
@@ -19,7 +20,7 @@ class SidebarMenuButton(QToolButton):
         painter.drawLine(x, y + 2, x + 3, y - 1)
 
 
-class NavigationSidebar(QFrame):
+class NavigationSidebar(LiquidGlassPanel):
     page_changed = Signal(int)
     source_changed = Signal(str)
     login_requested = Signal(str)
@@ -28,30 +29,37 @@ class NavigationSidebar(QFrame):
     rollback_requested = Signal()
 
     def __init__(self, registry, config, source_id, parent=None):
-        super().__init__(parent)
+        super().__init__(
+            parent, radius=24, tone="sidebar", blur=24, object_name="sidebar"
+        )
         self.registry = registry
         self.config = config
         self.source_id = source_id
-        self.setObjectName("sidebar")
-        self.setFixedWidth(244)
+        self.setFixedWidth(236)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 18, 14, 14)
-        layout.setSpacing(7)
+        layout.setContentsMargins(16, 20, 16, 16)
+        layout.setSpacing(8)
 
         brand = QHBoxLayout()
-        brand.setSpacing(11)
+        brand.setSpacing(12)
         mark = QLabel()
         mark.setObjectName("brandMark")
-        mark.setFixedSize(38, 38)
+        mark.setFixedSize(42, 42)
         mark.setAlignment(Qt.AlignCenter)
         mark.setPixmap(music_icon("brand", "#ffffff").pixmap(24, 24))
         brand.addWidget(mark)
+        brand_text = QVBoxLayout()
+        brand_text.setSpacing(1)
         title = QLabel("画廊")
         title.setObjectName("brandLabel")
-        brand.addWidget(title)
+        brand_text.addWidget(title)
+        subtitle = QLabel("PIXIV GALLERY")
+        subtitle.setObjectName("brandSub")
+        brand_text.addWidget(subtitle)
+        brand.addLayout(brand_text)
         brand.addStretch()
         layout.addLayout(brand)
-        layout.addSpacing(16)
+        layout.addSpacing(18)
 
         layout.addWidget(self._caption("站点"))
         self.source_button = self._menu_button("sourceButton", "source")
@@ -60,7 +68,7 @@ class NavigationSidebar(QFrame):
         self.source_button.setPopupMode(QToolButton.InstantPopup)
         self.source_menu.aboutToShow.connect(self._populate_sources)
         layout.addWidget(self.source_button)
-        layout.addSpacing(12)
+        layout.addSpacing(14)
         layout.addWidget(self._caption("浏览"))
 
         self.group = QButtonGroup(self)
@@ -103,7 +111,7 @@ class NavigationSidebar(QFrame):
         divider = QFrame()
         divider.setObjectName("sideDivider")
         divider.setFixedHeight(1)
-        layout.addSpacing(4)
+        layout.addSpacing(6)
         layout.addWidget(divider)
         layout.addWidget(self._caption("账号"))
         self.account_button = self._menu_button("accountButton", "account")

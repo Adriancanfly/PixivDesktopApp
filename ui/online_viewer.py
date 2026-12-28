@@ -22,6 +22,7 @@ import config as _cfg
 from ui import theme
 from ui.dialogs import error, info
 from ui.glass import GlassDialog
+from ui.liquid_glass import LiquidGlassPanel
 from workers import BookmarkToggleWorker, FollowArtistWorker, SingleDownloadWorker
 
 
@@ -350,8 +351,7 @@ class OnlineImageViewerDialog(GlassDialog):
         left.addLayout(nav_row)
         root.addLayout(left, 3)
 
-        side = QFrame()
-        side.setObjectName("sidePanel")
+        side = LiquidGlassPanel(self, radius=20, tone="panel", blur=18, object_name="sidePanel")
         side.setFixedWidth(310)
         sl = QVBoxLayout(side)
         sl.setContentsMargins(16, 16, 16, 16)

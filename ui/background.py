@@ -6,8 +6,8 @@ import shutil
 import tempfile
 
 from PIL import Image, ImageFilter, ImageOps
-from PySide6.QtCore import QRectF
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QRadialGradient
 
 import config as _cfg
 
@@ -60,6 +60,9 @@ class BackgroundRenderer:
         self._scrim = 0
         self.color = QColor("#24252a")
         self.opacity = 0.75
+        # Cache of full-window frosted renders used as liquid-glass backdrops.
+        self._frost_cache = {}
+        self._frost_size = (0, 0)
 
     def configure(self, options):
         color = QColor(options.get("background_color", "#24252a"))
@@ -73,6 +76,7 @@ class BackgroundRenderer:
             self._update_scrim()
             return
         self._key = key
+        self._frost_cache.clear()
         self._pixmap = QPixmap()
         self._image_mean = None
         if not path or not path.is_file():
@@ -128,3 +132,88 @@ class BackgroundRenderer:
             painter.restore()
         if self._scrim:
             painter.fillRect(target, QColor(18, 18, 24, self._scrim))
+        self._paint_aurora(painter, target)
+
+    def _paint_aurora(self, painter, target):
+        """Soft ambient colour mesh so translucent glass has something to refract."""
+        if target.width() <= 0 or target.height() <= 0:
+            return
+        has_image = (not self._pixmap.isNull()) and bool(self.opacity)
+        strength = 0.55 if has_image else 1.0
+        span = max(target.width(), target.height())
+        blobs = (
+            # (center x, center y, radius, colour, alpha)
+            (0.10, 0.04, 0.62, (10, 132, 255), 66),
+            (0.90, 0.02, 0.54, (191, 90, 242), 46),
+            (0.74, 0.96, 0.58, (50, 173, 230), 34),
+            (0.20, 0.92, 0.50, (255, 55, 95), 22),
+            (0.50, 0.36, 0.46, (64, 210, 255), 14),
+        )
+        painter.save()
+        painter.setPen(Qt.NoPen)
+        for cx, cy, radius, colour, alpha in blobs:
+            center = QPointF(
+                target.left() + target.width() * cx,
+                target.top() + target.height() * cy,
+            )
+            gradient = QRadialGradient(center, span * radius)
+            a = max(0, min(255, int(alpha * strength * (1.0 - self._scrim / 320.0))))
+            gradient.setColorAt(0.0, QColor(colour[0], colour[1], colour[2], a))
+            gradient.setColorAt(0.45, QColor(colour[0], colour[1], colour[2], int(a * 0.42)))
+            gradient.setColorAt(1.0, QColor(colour[0], colour[1], colour[2], 0))
+            painter.fillRect(target, gradient)
+        painter.restore()
+
+    # -- Liquid-glass backdrop helpers ----------------------------------------
+    def _render_full(self, width: int, height: int) -> QImage:
+        image = QImage(max(1, width), max(1, height), QImage.Format_RGB32)
+        image.fill(self.color)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        self.paint(painter, QRectF(0, 0, max(1, width), max(1, height)))
+        painter.end()
+        return image
+
+    def frosted_full(self, width: int, height: int, radius: int) -> QPixmap:
+        """Render the whole window background with extra gaussian frosting."""
+        width, height = max(1, int(width)), max(1, int(height))
+        if self._frost_size != (width, height):
+            self._frost_size = (width, height)
+            self._frost_cache.clear()
+        # Quantise radii so we only keep a few full-size textures in memory.
+        bucket = 12 if radius <= 14 else (18 if radius <= 20 else 24)
+        key = (
+            self._key, self._source_key, self._scrim, self.color.rgb(),
+            round(self.opacity, 3), bucket, width, height,
+        )
+        cached = self._frost_cache.get(key)
+        if cached is not None:
+            return cached
+        image = self._render_full(width, height)
+        rgba = image.convertToFormat(QImage.Format_RGBA8888)
+        raw = bytes(rgba.constBits())
+        pil = Image.frombuffer("RGBA", (width, height), raw, "raw", "RGBA", 0, 1).convert("RGB")
+        blurred = pil.filter(ImageFilter.GaussianBlur(float(bucket)))
+        raw = blurred.tobytes("raw", "RGB")
+        out_image = QImage(raw, width, height, width * 3, QImage.Format_RGB888).copy()
+        result = QPixmap.fromImage(out_image)
+        # Keep memory bounded: one cached texture per radius bucket for the
+        # current size / appearance, so switching between cards and panels
+        # never has to re-blur the whole window.
+        keep_tail = (self._key, self._source_key, self._scrim, self.color.rgb(),
+                     round(self.opacity, 3))
+        for old_key in [k for k in self._frost_cache
+                        if k[:5] != keep_tail or k[6:8] != (width, height)]:
+            self._frost_cache.pop(old_key, None)
+        self._frost_cache[key] = result
+        return result
+
+    def frosted_region(self, window_width: int, window_height: int, rect, radius: int) -> QPixmap:
+        """Return the frosted backdrop underneath ``rect`` (window coordinates)."""
+        full = self.frosted_full(window_width, window_height, radius)
+        if full.isNull():
+            return QPixmap()
+        source = QRect(rect).intersected(full.rect())
+        if source.isEmpty():
+            return QPixmap()
+        return full.copy(source)

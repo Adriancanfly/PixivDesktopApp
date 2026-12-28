@@ -1,3 +1,4 @@
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QProgressBar, QStackedWidget,
@@ -12,6 +13,7 @@ from source_accounts import SourceAccountConfig
 from ui.appearance_dialog import appearance_options
 from ui.background import BackgroundRenderer
 from ui.download_manager import DownloadManagerWidget
+from ui.liquid_glass import LiquidGlassPanel
 from ui.local_gallery import LocalGalleryWidget
 from ui.online_browser import OnlineBrowserWidget
 from ui.settings_dialog import SettingsDialog
@@ -72,31 +74,42 @@ class MainWindow(FramelessMainWindow):
         central.setMouseTracking(True)
         self.setCentralWidget(central)
         frame = QVBoxLayout(central)
-        frame.setContentsMargins(7, 4, 7, 7)
+        frame.setContentsMargins(10, 4, 10, 8)
         frame.setSpacing(0)
         self.title_bar = WindowTitleBar(self, APP_VERSION)
         frame.addWidget(self.title_bar)
         body = QWidget()
         outer = QHBoxLayout(body)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(10)
+        outer.setSpacing(12)
         frame.addWidget(body, 1)
         self.sidebar = NavigationSidebar(self.registry, self.config, self.source_id)
         outer.addWidget(self.sidebar)
 
         content = QWidget()
         column = QVBoxLayout(content)
-        column.setContentsMargins(14, 12, 14, 6)
+        column.setContentsMargins(16, 10, 16, 6)
         column.setSpacing(12)
-        heading = QVBoxLayout()
-        heading.setSpacing(3)
+        header = LiquidGlassPanel(
+            content, radius=22, tone="hero", blur=20, object_name="heroPanel"
+        )
+        heading = QHBoxLayout(header)
+        heading.setContentsMargins(22, 14, 22, 14)
+        heading.setSpacing(14)
+        heading_text = QVBoxLayout()
+        heading_text.setSpacing(3)
         self.page_title = QLabel()
         self.page_title.setObjectName("pageTitle")
         self.page_subtitle = QLabel()
         self.page_subtitle.setObjectName("pageSubtitle")
-        heading.addWidget(self.page_title)
-        heading.addWidget(self.page_subtitle)
-        column.addLayout(heading)
+        heading_text.addWidget(self.page_title)
+        heading_text.addWidget(self.page_subtitle)
+        heading.addLayout(heading_text, 1)
+        self.header_chip = QLabel("")
+        self.header_chip.setObjectName("headerChip")
+        self.header_chip.setAlignment(Qt.AlignCenter)
+        heading.addWidget(self.header_chip, 0, Qt.AlignVCenter)
+        column.addWidget(header)
 
         self.stack = QStackedWidget()
         self.local_page = LocalGalleryWidget(self.db, self.pixiv_provider, self.config)
@@ -151,6 +164,12 @@ class MainWindow(FramelessMainWindow):
         )[index]
         self.page_title.setText(title)
         self.page_subtitle.setText(subtitle)
+        chip = (
+            "本地归档",
+            f"{source_name} 在线",
+            "Pixiv 同步",
+        )[index]
+        self.header_chip.setText(chip)
         if index == 1:
             self.online_page.ensure_auto_loaded()
 
