@@ -446,6 +446,9 @@ class LocalGalleryWidget(QWidget):
         self._source_filter = str(self.source_combo.currentData() or "all")
         self.config.set("local_source_filter", self._source_filter)
         self.current_page = 0
+        self.selected_tags.clear()
+        self.excluded_tags.clear()
+        self._update_active_tags_label()
         self._apply_capabilities()
         self.refresh_all()
 

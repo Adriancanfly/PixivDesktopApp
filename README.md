@@ -286,7 +286,7 @@ providers/
 - `data/config.json`：本地配置（下载路径、缓存路径、代理、登录 Token、偏好设置）
 - `data/pixiv_library.db`：SQLite 数据库（画师、作品、图片路径、尺寸方向、标签、同步记录）
 - `data/thumb_cache/`、`online_preview_cache/`、`local_thumb_cache/`、`avatar_cache/`：各类图片缓存（可在设置中迁移至其他盘符）
-- `downloads/`：默认下载目录（按站点分别归档为 `downloads/<站点>/<画师名_画师ID>/作品ID_p页码.后缀`）
+- `downloads/`：默认下载目录（Pixiv 保持旧版 `download_dir/<画师名_画师ID>/作品ID_p页码.后缀`；ATFBooru 及后续站点使用 `download_dir/<source_id>/<画师名_画师ID>/作品ID_p页码.后缀`。数据库保存文件绝对路径，因此目录分离不影响统一本地图库浏览）
 - `backups/`：软件更新前自动备份（`backup_*`）、回退前自动备份（`pre_rollback_*`）与已应用的离线安装包（`applied_zips/`）；每个备份目录内的 `manifest.json` 记录版本、被覆盖文件与此前不存在的新增文件清单
 - `updates/`：待安装的离线 `.zip` 更新包（也可放置旧版本 zip 用于线下回退）
 

@@ -81,13 +81,20 @@ class HashScanWorker(QThread):
             except (TypeError, ValueError):
                 threshold = 8
             threshold = max(0, threshold)
-            records = [
-                record for record in self.db.get_image_hashes()
-                if record.get("phash")
-            ]
+            if self._stop_event.is_set():
+                stopped = True
+                records = []
+            else:
+                records = [
+                    record for record in self.db.get_image_hashes()
+                    if record.get("phash")
+                ]
             index = HashIndex(records) if records else None
             seen_pairs = set()
             for item, data in computed:
+                if self._stop_event.is_set():
+                    stopped = True
+                    break
                 current = self._ref(item)
                 hits = index.query(
                     data["phash"],
@@ -95,6 +102,9 @@ class HashScanWorker(QThread):
                     threshold=threshold,
                 ) if index else []
                 for record, distance, aspect_delta in hits:
+                    if self._stop_event.is_set():
+                        stopped = True
+                        break
                     other = {
                         "source": record["source"],
                         "illust_id": int(record["illust_id"]),
@@ -126,6 +136,8 @@ class HashScanWorker(QThread):
                         origin="scan",
                     )
                     pairs_added += 1
+                if stopped:
+                    break
 
             if not stopped and self._stop_event.is_set():
                 stopped = True

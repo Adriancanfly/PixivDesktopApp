@@ -40,9 +40,47 @@ class ImageUtilsTests(unittest.TestCase):
         self.assertEqual(hits[0][1], 0)
         self.assertEqual(idx.query(h["phash"], 2.5, threshold=8), [])  # aspect rejected
 
+    def test_hash_index_large_corpus_exact_near_and_aspect(self):
+        rng = np.random.default_rng(20261228)
+        raw = rng.integers(0, 1 << 32, size=(1000, 2), dtype=np.uint64)
+        values = (raw[:, 0] << np.uint64(32)) | raw[:, 1]
+        target = 0x0123456789ABCDEF
+        near5 = target ^ 0x1F  # differs from target in 5 bits
+        records = [
+            {"key": index, "phash": f"{int(value):016x}", "aspect": 1.0}
+            for index, value in enumerate(values)
+        ]
+        records.extend([
+            {"key": "exact", "phash": f"{target:016x}", "aspect": 1.0},
+            {"key": "near5", "phash": f"{near5:016x}", "aspect": 1.0},
+            {"key": "near5_aspect", "phash": f"{near5:016x}", "aspect": 1.05},
+            {"key": "aspect_far", "phash": f"{target:016x}", "aspect": 1.6},
+        ])
+        index = HashIndex(records)
+
+        exact_hits = index.query(f"{target:016x}", 1.0, threshold=0)
+        self.assertEqual(
+            [(hit[0]["key"], hit[1], hit[2]) for hit in exact_hits],
+            [("exact", 0, 0.0)],
+        )
+
+        near_hits = index.query(f"{target:016x}", 1.0, threshold=8)
+        self.assertEqual(
+            [hit[0]["key"] for hit in near_hits],
+            ["exact", "near5", "near5_aspect"],
+        )
+        self.assertEqual([hit[1] for hit in near_hits], [0, 5, 5])
+        self.assertGreater(near_hits[2][2], near_hits[1][2])
+        self.assertNotIn("aspect_far", [hit[0]["key"] for hit in near_hits])
+
+        far_hits = index.query(f"{target:016x}", 1.6, threshold=0)
+        self.assertEqual([hit[0]["key"] for hit in far_hits], ["aspect_far"])
+
     def test_bad_file_returns_none(self):
         tmp = Path(tempfile.mkdtemp()); p = tmp / "bad.png"; p.write_bytes(b"not an image")
-        self.assertIsNone(compute_image_hashes(p))
+        with self.assertLogs("image_utils", level="WARNING") as logs:
+            self.assertIsNone(compute_image_hashes(p))
+        self.assertTrue(any("bad.png" in message for message in logs.output))
 
 
 if __name__ == "__main__":

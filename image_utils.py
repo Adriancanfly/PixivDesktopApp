@@ -1,10 +1,13 @@
 import hashlib
+import logging
 import math
-from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 import numpy as np
 from PIL import Image
+
+
+logger = logging.getLogger(__name__)
 
 
 def _dct_matrix(n: int) -> np.ndarray:
@@ -54,7 +57,8 @@ def compute_image_hashes(path) -> Optional[dict]:
             "width": int(width), "height": int(height),
             "aspect": float(width) / float(height) if height else 0.0,
         }
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to compute image hashes for %s: %s", path, exc)
         return None
 
 
@@ -63,36 +67,52 @@ def hamming_hex(a: str, b: str) -> int:
 
 
 class HashIndex:
-    """32 x 2-bit band index for 64-bit pHash candidates (complete for threshold <= 31)."""
+    """Vectorized exact pHash similarity index.
 
-    BAND_COUNT = 32
-    BAND_BITS = 2
+    The previous 32 x 2-bit band index pruned almost nothing (two random
+    64-bit hashes share at least one band with very high probability), so
+    every query degraded to a full Python scan.  This implementation keeps
+    the same public API and return shape but stores hashes as ``np.uint64``
+    and computes XOR + popcount for the whole corpus with NumPy.  No band
+    pruning is performed: the threshold and aspect masks are exact.
+    """
 
     def __init__(self, records):
         self.records = list(records)
-        self.buckets = [defaultdict(list) for _ in range(self.BAND_COUNT)]
+        hashes = np.empty(len(self.records), dtype=np.uint64)
+        aspects = np.empty(len(self.records), dtype=np.float64)
         for idx, rec in enumerate(self.records):
-            ph = int(rec["phash"], 16)
-            for band in range(self.BAND_COUNT):
-                self.buckets[band][(ph >> (self.BAND_BITS * band)) & 0x3].append(idx)
+            hashes[idx] = np.uint64(int(rec["phash"], 16))
+            aspects[idx] = float(rec.get("aspect") or 0)
+        self._hashes = hashes
+        self._aspects = aspects
 
     def query(self, phash: str, aspect: float, threshold: int = 8,
               aspect_tolerance: float = 0.10):
-        ph = int(phash, 16)
-        candidates = set()
-        for band in range(self.BAND_COUNT):
-            candidates.update(self.buckets[band].get((ph >> (self.BAND_BITS * band)) & 0x3, ()))
-        hits = []
-        for idx in candidates:
-            rec = self.records[idx]
-            ra = float(rec.get("aspect") or 0)
-            if ra <= 0 or aspect <= 0:
-                continue
-            delta = abs(ra - aspect) / max(ra, aspect)
-            if delta > aspect_tolerance:
-                continue
-            dist = (ph ^ int(rec["phash"], 16)).bit_count()
-            if dist <= threshold:
-                hits.append((rec, dist, delta))
+        if not self.records:
+            return []
+        aspect = float(aspect)
+        if aspect <= 0:
+            return []
+        ph = np.uint64(int(phash, 16))
+        xor = np.bitwise_xor(self._hashes, ph)
+        # View the uint64 words as bytes (order is irrelevant for popcount),
+        # expand to bits and sum per record.  Max distance is 64, so uint8
+        # is plenty and keeps the reduction cheap.
+        dist = np.unpackbits(
+            np.ascontiguousarray(xor).view(np.uint8).reshape(-1, 8), axis=1
+        ).sum(axis=1, dtype=np.uint8)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            deltas = np.abs(self._aspects - aspect) / np.maximum(self._aspects, aspect)
+        mask = (
+            (self._aspects > 0)
+            & np.isfinite(deltas)
+            & (deltas <= aspect_tolerance)
+            & (dist <= threshold)
+        )
+        hits = [
+            (self.records[int(idx)], int(dist[idx]), float(deltas[idx]))
+            for idx in np.nonzero(mask)[0]
+        ]
         hits.sort(key=lambda x: (x[1], x[2]))
         return hits

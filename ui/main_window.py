@@ -161,6 +161,7 @@ class MainWindow(FramelessMainWindow):
             lambda msg: self.statusBar().showMessage(msg, 6000)
         )
         self.duplicate_page.progress_changed.connect(self._update_status_progress)
+        self.duplicate_page.library_changed.connect(self.local_page.refresh_all)
 
         status = QStatusBar()
         status.setMouseTracking(True)

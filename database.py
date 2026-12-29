@@ -257,8 +257,15 @@ class Database:
                 self._ensure_additive_columns(conn)
             self._backfill_external_links(conn)
         finally:
+            # ``PRAGMA foreign_keys`` is a no-op inside a transaction.  The
+            # schema creation / backfill above opens an implicit transaction,
+            # so commit first and only then re-enable enforcement.  Otherwise
+            # foreign keys would silently stay disabled for the whole process.
+            conn.commit()
             conn.execute("PRAGMA foreign_keys = ON;")
         conn.commit()
+        if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            raise RuntimeError("SQLite foreign key enforcement could not be enabled")
 
     @staticmethod
     def _ensure_additive_columns(conn: sqlite3.Connection):
@@ -824,6 +831,15 @@ class Database:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def artist_exists(self, source, artist_id) -> bool:
+        """Return whether an artist row exists for ``source``/``artist_id``."""
+        source = self._norm_source(source)
+        row = self._conn().execute(
+            "SELECT 1 FROM artists WHERE source=? AND artist_id=?",
+            (source, int(artist_id)),
+        ).fetchone()
+        return row is not None
+
     def _canonical_artist_map(self, source=None):
         conn = self._conn()
         params = []
@@ -875,6 +891,7 @@ class Database:
             "FROM artists a LEFT JOIN illusts i "
             "ON i.source=a.source AND i.artist_id=a.artist_id "
             f"WHERE {where} GROUP BY a.source, a.artist_id, a.name "
+            "HAVING COUNT(i.illust_id) > 0 "
             "ORDER BY a.source, a.artist_id",
             params,
         ).fetchall()
@@ -1004,7 +1021,10 @@ class Database:
                 aspect_delta=excluded.aspect_delta, reason=excluded.reason,
                 origin=excluded.origin, fresh_source=excluded.fresh_source,
                 fresh_illust=excluded.fresh_illust, fresh_page=excluded.fresh_page,
-                status='pending', created_at=excluded.created_at
+                status=CASE WHEN duplicate_pairs.status IN ('ignored', 'resolved')
+                            THEN duplicate_pairs.status
+                            ELSE excluded.status END,
+                created_at=excluded.created_at
             """,
             (*a, *b, int(distance), float(aspect_delta), reason, origin,
              *(fresh_key if fresh_key else (None, None, None)), status, now),
@@ -1080,6 +1100,11 @@ class Database:
                     item = dict(row)
                     item["is_fresh"] = ref in fresh_refs
                     items.append(item)
+            if not items:
+                # Ghost group: both endpoints' image rows are gone (for
+                # example after an external deletion).  Nothing is left to
+                # review, so do not surface an empty card.
+                continue
             result.append({
                 "pair_ids": [int(row["id"]) for row in pairs],
                 "distance": min(int(row["distance"]) for row in pairs),
@@ -1140,11 +1165,24 @@ class Database:
 
     def find_suppression(self, source, illust_id, page_index, links=None, sha256=""):
         conn = self._conn()
+        source = self._norm_source(source)
+        illust_id = int(illust_id)
+        page_index = int(page_index)
+        # A suppression row stores both the removed work and the work the
+        # user chose to keep.  Never let that row suppress the kept work
+        # itself, whether it is looked up by reference, shared link or hash.
+        # ``IS`` is used so NULL kept columns never compare equal.
+        kept_params = (source, illust_id, page_index)
+        exclude_kept = (
+            " AND NOT (kept_source IS ? AND kept_illust_id IS ? "
+            "AND kept_page_index IS ?)"
+        )
         row = conn.execute(
             "SELECT * FROM duplicate_suppressions "
             "WHERE source=? AND illust_id=? AND page_index=? "
+            + exclude_kept +
             "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (self._norm_source(source), int(illust_id), int(page_index)),
+            (source, illust_id, page_index, *kept_params),
         ).fetchone()
         if row:
             return dict(row)
@@ -1156,16 +1194,19 @@ class Database:
             row = conn.execute(
                 "SELECT * FROM duplicate_suppressions "
                 "WHERE external_type=? AND external_id=? AND page_index=? "
+                + exclude_kept +
                 "ORDER BY created_at DESC, id DESC LIMIT 1",
-                (str(link_type), str(external_id), int(page_index)),
+                (str(link_type), str(external_id), page_index, *kept_params),
             ).fetchone()
             if row:
                 return dict(row)
         if sha256:
             row = conn.execute(
-                "SELECT * FROM duplicate_suppressions WHERE sha256=? "
+                "SELECT * FROM duplicate_suppressions WHERE sha256=?"
+                + exclude_kept +
+                " "
                 "ORDER BY created_at DESC, id DESC LIMIT 1",
-                (str(sha256),),
+                (str(sha256), *kept_params),
             ).fetchone()
             if row:
                 return dict(row)

@@ -266,7 +266,7 @@ class BooruProviderBase(BaseSourceProvider):
         illust = dict(illust)
         illust["source"] = self.source_id
         iid = int(illust["illust_id"])
-        links = library_service.record_work_links_for(db, self, illust)
+        links = library_service.resolve_work_links(db, self, illust)
         decision = library_service.precheck_exact_duplicate(
             db, self.source_id, illust, links, self._config
         )
@@ -284,6 +284,9 @@ class BooruProviderBase(BaseSourceProvider):
         target_dir = Path(download_dir) / self.source_id / artist_folder
         target_dir.mkdir(parents=True, exist_ok=True)
         db.upsert_illust(illust, illust.get("tags", []), source=self.source_id)
+        # Foreign keys are enforced: write work_links only after the parent
+        # illusts row exists.
+        library_service.record_work_links_for(db, self, illust, links=links)
         downloaded = skipped = 0
         for idx, url in enumerate(urls):
             if stop_check and stop_check():

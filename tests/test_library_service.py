@@ -246,6 +246,195 @@ class LibraryServiceTests(unittest.TestCase):
             self.db.get_work_links("atfbooru", 14)[0]["external_id"], "14"
         )
 
+    def test_brand_new_work_links_recorded_after_upsert_with_fk_on(self):
+        self.assertEqual(
+            self.db._conn().execute("PRAGMA foreign_keys").fetchone()[0], 1
+        )
+        payload = BytesIO()
+        Image.new("RGB", (24, 24), (80, 90, 100)).save(payload, "PNG")
+
+        pixiv = PixivClient()
+        pixiv.download_image_bytes = lambda url, **kwargs: payload.getvalue()
+        pixiv_illust = {
+            "illust_id": 301,
+            "page_count": 1,
+            "artist_id": 1,
+            "artist_name": "A",
+            "original_urls": ["https://example/301.png"],
+        }
+        self.assertEqual(
+            pixiv.download_illust_to_library(
+                pixiv_illust,
+                str(self.tmp / "pixiv-downloads"),
+                self.db,
+                write_sidecar_json=False,
+                delay=0,
+                config=self.cfg,
+            ),
+            (1, 0),
+        )
+        self.assertEqual(
+            [link["external_id"] for link in self.db.get_work_links("pixiv", 301)],
+            ["301"],
+        )
+
+        booru = _FakeBooru()
+        booru.download_image_bytes = lambda url, **kwargs: payload.getvalue()
+        booru_illust = {
+            "illust_id": 302,
+            "page_count": 1,
+            "artist_id": 1,
+            "artist_name": "A",
+            "original_urls": ["https://example/302.png"],
+            "_links": [
+                {
+                    "link_type": "pixiv_illust",
+                    "external_id": "777",
+                    "url": "https://www.pixiv.net/artworks/777",
+                }
+            ],
+        }
+        self.assertEqual(
+            booru.download_illust_to_library(
+                booru_illust,
+                str(self.tmp / "booru-downloads"),
+                self.db,
+                write_sidecar_json=False,
+                delay=0,
+            ),
+            (1, 0),
+        )
+        self.assertEqual(
+            [
+                (link["link_type"], link["external_id"])
+                for link in self.db.get_work_links("fakebooru", 302)
+            ],
+            [("pixiv_illust", "777")],
+        )
+
+    def test_kept_work_is_not_suppressed_after_duplicate_deletion(self):
+        pixiv_img = self.tmp / "pixiv5.png"
+        Image.new("RGB", (40, 40), (10, 20, 30)).save(pixiv_img)
+        atf_img = self.tmp / "atf1.png"
+        atf_img.write_bytes(pixiv_img.read_bytes())
+        self._add_work("pixiv", 5, link_external="5", img=pixiv_img)
+        self._add_work("atfbooru", 1, link_external="5", img=atf_img)
+        image_hash = compute_image_hashes(atf_img)
+        self.db.upsert_image_hash("pixiv", 5, 0, image_hash)
+        self.db.upsert_image_hash("atfbooru", 1, 0, image_hash)
+
+        kept = {"source": "pixiv", "illust_id": 5, "page_index": 0}
+        files = ls.delete_duplicate_image(
+            self.db,
+            "atfbooru",
+            1,
+            0,
+            kept_ref=kept,
+            reason="hash_duplicate",
+        )
+        self.assertEqual(files, [str(atf_img)])
+        self.assertFalse(atf_img.exists())
+
+        links = [{"link_type": "pixiv_illust", "external_id": "5", "url": ""}]
+        self.assertIsNotNone(self.db.find_suppression("atfbooru", 1, 0))
+        self.assertIsNone(self.db.find_suppression("pixiv", 5, 0))
+        self.assertIsNone(
+            self.db.find_suppression("pixiv", 5, 0, links=links)
+        )
+        self.assertIsNone(
+            self.db.find_suppression(
+                "pixiv", 5, 0, sha256=image_hash["sha256"]
+            )
+        )
+        self.assertIsNone(
+            ls.precheck_exact_duplicate(
+                self.db,
+                "pixiv",
+                {"illust_id": 5, "page_count": 1},
+                links,
+                self.cfg,
+            )
+        )
+        self.assertFalse(
+            ls.is_page_suppressed(
+                self.db,
+                "pixiv",
+                5,
+                0,
+                links=links,
+                sha256=image_hash["sha256"],
+            )
+        )
+
+    def test_precheck_scans_past_ineligible_first_link_hit(self):
+        img = self.tmp / "cover.png"
+        Image.new("RGB", (20, 20), (30, 40, 50)).save(img)
+        self._add_work("atfbooru", 100, link_external="555", page_count=2)
+        self._add_work("pixiv", 200, link_external="555", img=img, page_count=1)
+        links = [{"link_type": "pixiv_illust", "external_id": "555", "url": ""}]
+        incoming = {"illust_id": 999, "page_count": 1}
+
+        decision = ls.precheck_exact_duplicate(
+            self.db, "newcomer", incoming, links, self.cfg
+        )
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision["action"], "skip")
+        self.assertEqual(
+            decision["kept"],
+            {"source": "pixiv", "illust_id": 200, "page_index": 0},
+        )
+        suppression = self.db.find_suppression("newcomer", 999, 0)
+        self.assertIsNotNone(suppression)
+        self.assertEqual(suppression["kept_source"], "pixiv")
+        self.assertEqual(suppression["kept_illust_id"], 200)
+
+    def test_rebuild_scan_pairs_respects_threshold(self):
+        img1 = self.tmp / "hash1.png"
+        img2 = self.tmp / "hash2.png"
+        Image.new("RGB", (50, 50), (1, 2, 3)).save(img1)
+        Image.new("RGB", (50, 50), (4, 5, 6)).save(img2)
+        self._add_work("pixiv", 401, img=img1)
+        self._add_work("atfbooru", 402, img=img2)
+        self.db.upsert_image_hash(
+            "pixiv",
+            401,
+            0,
+            {
+                "sha256": "a" * 64,
+                "phash": "0" * 16,
+                "dhash": "0" * 16,
+                "width": 50,
+                "height": 50,
+                "aspect": 1.0,
+            },
+        )
+        self.db.upsert_image_hash(
+            "atfbooru",
+            402,
+            0,
+            {
+                "sha256": "b" * 64,
+                "phash": "000000000000001f",
+                "dhash": "0" * 16,
+                "width": 50,
+                "height": 50,
+                "aspect": 1.0,
+            },
+        )
+
+        self.assertEqual(ls.rebuild_scan_pairs(self.db, threshold=2), 0)
+        self.assertEqual(self.db.get_pending_duplicate_groups(), [])
+
+        self.assertEqual(ls.rebuild_scan_pairs(self.db, threshold=8), 1)
+        groups = self.db.get_pending_duplicate_groups()
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["distance"], 5)
+        self.assertEqual(groups[0]["origin"], "scan")
+        row = self.db._conn().execute(
+            "SELECT reason, origin FROM duplicate_pairs"
+        ).fetchone()
+        self.assertEqual((row["reason"], row["origin"]), ("hash_similar", "scan"))
+
     def test_per_page_suppression_skips_only_suppressed_pixiv_page(self):
         payload = BytesIO()
         Image.new("RGB", (24, 24), (100, 30, 20)).save(payload, "PNG")

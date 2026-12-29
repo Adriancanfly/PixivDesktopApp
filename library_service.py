@@ -48,7 +48,13 @@ def _normalize_links(links):
     return normalized
 
 
-def record_work_links_for(db, provider, illust) -> list[dict]:
+def resolve_work_links(db, provider, illust) -> list[dict]:
+    """Return normalized work links without writing them to the database.
+
+    Download helpers need the links for the exact-duplicate precheck, which
+    runs before the artwork row exists.  With foreign keys enabled the
+    actual ``work_links`` write must happen after ``upsert_illust``.
+    """
     source = provider.source_id
     illust_id = int(illust["illust_id"])
     try:
@@ -57,6 +63,17 @@ def record_work_links_for(db, provider, illust) -> list[dict]:
         return db.get_work_links(source, illust_id)
     if not links:
         return db.get_work_links(source, illust_id)
+
+    return links
+
+
+def record_work_links_for(db, provider, illust, links=None) -> list[dict]:
+    source = provider.source_id
+    illust_id = int(illust["illust_id"])
+    if links is None:
+        links = resolve_work_links(db, provider, illust)
+        if not links:
+            return db.get_work_links(source, illust_id)
     db.record_work_links(source, illust_id, links)
     return links
 
@@ -94,36 +111,97 @@ def precheck_exact_duplicate(db, source, illust, links, config) -> dict | None:
             exclude_source=source,
             exclude_illust_id=illust_id,
         )
-        if not hits:
-            continue
-        hit = hits[0]
-        hit_detail = None
-        try:
-            hit_detail = db.get_illust_detail(
-                int(hit["illust_id"]), source=hit["source"]
+        # Several works can share one external link (for example a Pixiv
+        # artwork and a booru mirror).  Only a single-page existing work is
+        # an eligible "kept" target, so inspect every hit instead of only
+        # the first one.
+        for hit in hits:
+            hit_detail = None
+            try:
+                hit_detail = db.get_illust_detail(
+                    int(hit["illust_id"]), source=hit["source"]
+                )
+            except Exception:
+                pass
+            hit_page_count = hit.get("page_count")
+            if hit_page_count is None and hit_detail:
+                hit_page_count = hit_detail.get("page_count", 1)
+            if int(hit_page_count or 1) > 1:
+                continue
+            kept = {
+                "source": hit["source"],
+                "illust_id": int(hit["illust_id"]),
+                "page_index": 0,
+            }
+            db.record_suppression(
+                source,
+                illust_id,
+                0,
+                "exact_link",
+                kept_ref=kept,
+                links=links,
             )
-        except Exception:
-            pass
-        hit_page_count = hit.get("page_count")
-        if hit_page_count is None and hit_detail:
-            hit_page_count = hit_detail.get("page_count", 1)
-        if int(hit_page_count or 1) > 1:
-            continue
-        kept = {
-            "source": hit["source"],
-            "illust_id": int(hit["illust_id"]),
-            "page_index": 0,
-        }
-        db.record_suppression(
-            source,
-            illust_id,
-            0,
-            "exact_link",
-            kept_ref=kept,
-            links=links,
-        )
-        return {"action": "skip", "reason": "linked", "kept": kept}
+            return {"action": "skip", "reason": "linked", "kept": kept}
     return None
+
+
+def rebuild_scan_pairs(db, threshold=8, aspect_tolerance=0.10) -> int:
+    """Recompute review-only pHash candidates for every hashed image.
+
+    Changing the threshold in the review page previously only filtered the
+    groups that already existed.  This rebuilds the candidate set from all
+    stored hashes so a higher (or lower) threshold actually takes effect.
+    Perceptual similarity only creates review candidates; it never skips or
+    deletes anything.
+    """
+    try:
+        threshold = int(threshold)
+    except (TypeError, ValueError):
+        threshold = 8
+    threshold = max(0, threshold)
+    records = [row for row in db.get_image_hashes() if row.get("phash")]
+    if len(records) < 2:
+        return 0
+
+    index = HashIndex(records)
+    seen_pairs = set()
+    added = 0
+    for record in records:
+        current = (
+            str(record["source"]),
+            int(record["illust_id"]),
+            int(record["page_index"]),
+        )
+        hits = index.query(
+            record["phash"],
+            float(record.get("aspect") or 0),
+            threshold=threshold,
+            aspect_tolerance=aspect_tolerance,
+        )
+        for other, distance, aspect_delta in hits:
+            candidate = (
+                str(other["source"]),
+                int(other["illust_id"]),
+                int(other["page_index"]),
+            )
+            if candidate == current:
+                continue
+            pair_key = tuple(sorted((current, candidate)))
+            if pair_key in seen_pairs:
+                continue
+            seen_pairs.add(pair_key)
+            db.add_duplicate_pair(
+                {"source": current[0], "illust_id": current[1],
+                 "page_index": current[2]},
+                {"source": candidate[0], "illust_id": candidate[1],
+                 "page_index": candidate[2]},
+                distance,
+                aspect_delta,
+                reason="hash_similar",
+                origin="scan",
+            )
+            added += 1
+    return added
 
 
 def is_page_suppressed(db, source, illust_id, page_index, links=None, sha256="") -> bool:
@@ -335,11 +413,7 @@ def _artist_needs_links(db, source, artist_id) -> bool:
     # An artist inserted by an older database or a lightweight test double may
     # not appear in artists_needing_links until it has been checked once.
     try:
-        row = db._conn().execute(
-            "SELECT 1 FROM artists WHERE source=? AND artist_id=?",
-            (source, int(artist_id)),
-        ).fetchone()
-        return row is None
+        return not db.artist_exists(source, artist_id)
     except Exception:
         return not db.get_artist_links(source, artist_id)
 

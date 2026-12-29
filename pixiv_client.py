@@ -743,7 +743,6 @@ class PixivClient:
             "external_id": str(illust_id),
             "url": f"https://www.pixiv.net/artworks/{illust_id}",
         }]
-        db.record_work_links("pixiv", illust_id, links)
         decision = library_service.precheck_exact_duplicate(
             db, "pixiv", illust, links, config
         )
@@ -773,6 +772,9 @@ class PixivClient:
         target_dir.mkdir(parents=True, exist_ok=True)
 
         db.upsert_illust(illust, illust.get("tags", []))
+        # Foreign keys are enforced: write work_links only after the parent
+        # illusts row exists.
+        db.record_work_links("pixiv", illust_id, links)
 
         downloaded = 0
         skipped = 0

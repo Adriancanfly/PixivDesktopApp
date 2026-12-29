@@ -151,6 +151,7 @@ class DuplicateReviewWidget(QWidget):
                 DuplicateReviewWidget._clear_layout(child_layout)
 
     def refresh_groups(self):
+        self._update_scan_button()
         threshold = self.threshold_spin.value()
         try:
             groups = self.db.get_pending_duplicate_groups()
@@ -357,9 +358,25 @@ class DuplicateReviewWidget(QWidget):
         self._set_status(f"已删除 {deleted}/{expected} 个文件")
 
     def _on_threshold_changed(self, value):
-        self._config_set("dedup_phash_threshold", int(value))
+        threshold = int(value)
+        self._config_set("dedup_phash_threshold", threshold)
+        try:
+            rebuilt = library_service.rebuild_scan_pairs(self.db, threshold)
+        except Exception as exc:
+            self.refresh_groups()
+            self._set_status(f"阈值已保存，但重建候选失败：{exc}")
+            return
         self.refresh_groups()
-        self._set_status(f"已更新阈值，新扫描将使用 {value}")
+        self._set_status(f"已更新阈值 {threshold}，已重建候选（{rebuilt} 组）")
+
+    def _update_scan_button(self):
+        try:
+            missing = len(self.db.get_images_missing_hashes())
+        except Exception:
+            missing = 0
+        self.scan_button.setText(
+            f"扫描相似图片 ({missing})" if missing else "扫描相似图片"
+        )
 
     def _set_status(self, message):
         self.status_label.setText(message)

@@ -77,6 +77,144 @@ class DatabaseDedupTests(unittest.TestCase):
         self.db.set_duplicate_pair_status(pid, "resolved")
         self.assertEqual(self.db.get_pending_duplicate_groups(), [])
 
+    def test_foreign_keys_are_enabled_and_delete_illust_cascades(self):
+        db_path = self.tmp / "fk.db"
+        db = Database(db_path)
+        self.assertEqual(
+            db._conn().execute("PRAGMA foreign_keys").fetchone()[0], 1
+        )
+        reopened = Database(db_path)
+        self.assertEqual(
+            reopened._conn().execute("PRAGMA foreign_keys").fetchone()[0], 1
+        )
+
+        image_path = self.tmp / "cascade.png"
+        image_path.write_bytes(b"cascade test")
+        _mk_work(
+            db, "pixiv", 55, 7, "Artist", image_path,
+            tags=[{"name": "cascade-tag"}],
+        )
+        db.record_work_links(
+            "pixiv",
+            55,
+            [{"link_type": "pixiv_illust", "external_id": "55", "url": ""}],
+        )
+        db.upsert_image_hash(
+            "pixiv",
+            55,
+            0,
+            {
+                "sha256": "aa",
+                "phash": "0" * 16,
+                "dhash": "0" * 16,
+                "width": 100,
+                "height": 200,
+                "aspect": 0.5,
+            },
+        )
+
+        db.delete_illust(55, delete_files=True, source="pixiv")
+        self.assertFalse(image_path.exists())
+        conn = db._conn()
+        for table in ("illusts", "images", "illust_tags", "work_links", "image_hashes"):
+            count = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE source=? AND illust_id=?",
+                ("pixiv", 55),
+            ).fetchone()[0]
+            self.assertEqual(count, 0, table)
+        self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_ghost_duplicate_group_is_skipped(self):
+        _mk_work(self.db, "pixiv", 1, 10, "A", self.tmp / "1.jpg")
+        _mk_work(self.db, "atfbooru", 2, 20, "B", self.tmp / "2.jpg")
+        self.db.add_duplicate_pair(
+            {"source": "pixiv", "illust_id": 1, "page_index": 0},
+            {"source": "atfbooru", "illust_id": 2, "page_index": 0},
+            distance=1,
+            aspect_delta=0.0,
+            reason="hash_similar",
+            origin="scan",
+        )
+        self.assertEqual(len(self.db.get_pending_duplicate_groups()), 1)
+
+        self.db.delete_illust(1, source="pixiv")
+        partial = self.db.get_pending_duplicate_groups()
+        self.assertEqual(len(partial), 1)
+        self.assertEqual(
+            [(item["source"], item["illust_id"]) for item in partial[0]["items"]],
+            [("atfbooru", 2)],
+        )
+
+        self.db.delete_illust(2, source="atfbooru")
+        self.assertEqual(self.db.get_pending_duplicate_groups(), [])
+
+    def test_add_duplicate_pair_preserves_terminal_status_and_updates_metadata(self):
+        a = {"source": "pixiv", "illust_id": 1, "page_index": 0}
+        b = {"source": "atfbooru", "illust_id": 2, "page_index": 0}
+        pair_id = self.db.add_duplicate_pair(
+            a, b, distance=2, aspect_delta=0.01,
+            reason="hash_similar", origin="download", fresh=b,
+        )
+        self.db.ignore_duplicate_pair(pair_id)
+        conn = self.db._conn()
+        conn.execute(
+            "UPDATE duplicate_pairs SET created_at=? WHERE id=?",
+            ("2000-01-01T00:00:00", pair_id),
+        )
+        conn.commit()
+
+        same_id = self.db.add_duplicate_pair(
+            b, a, distance=7, aspect_delta=0.05,
+            reason="exact_link", origin="scan", fresh=a,
+        )
+        self.assertEqual(same_id, pair_id)
+        row = conn.execute(
+            "SELECT * FROM duplicate_pairs WHERE id=?", (pair_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "ignored")
+        self.assertEqual(row["distance"], 7)
+        self.assertAlmostEqual(row["aspect_delta"], 0.05)
+        self.assertEqual(row["reason"], "exact_link")
+        self.assertEqual(row["origin"], "scan")
+        self.assertEqual(
+            (row["fresh_source"], row["fresh_illust"], row["fresh_page"]),
+            ("pixiv", 1, 0),
+        )
+        self.assertNotEqual(row["created_at"], "2000-01-01T00:00:00")
+
+        self.db.set_duplicate_pair_status(pair_id, "resolved")
+        self.db.add_duplicate_pair(
+            a, b, distance=9, aspect_delta=0.1,
+            reason="hash_similar", origin="download",
+        )
+        row = conn.execute(
+            "SELECT * FROM duplicate_pairs WHERE id=?", (pair_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "resolved")
+        self.assertEqual(row["distance"], 9)
+
+    def test_unified_artists_exclude_zero_work_artists_and_artist_exists(self):
+        _mk_work(self.db, "pixiv", 1, 10, "A", self.tmp / "1.jpg")
+        self.db.upsert_artist(99, "NoWorks")
+        self.db.record_artist_links(
+            "atfbooru",
+            77,
+            [{"link_type": "pixiv_user", "external_id": "10", "url": ""}],
+        )
+
+        self.assertTrue(self.db.artist_exists("pixiv", 10))
+        self.assertTrue(self.db.artist_exists("pixiv", 99))
+        self.assertTrue(self.db.artist_exists("atfbooru", 77))
+        self.assertFalse(self.db.artist_exists("atfbooru", 10))
+
+        unified = self.db.get_unified_artists()
+        self.assertEqual(len(unified), 1)
+        self.assertEqual(unified[0]["canonical_key"], "pixiv:10")
+        self.assertEqual(unified[0]["count"], 1)
+        self.assertEqual(unified[0]["sources"], "pixiv")
+        self.assertEqual(len(self.db.get_unified_artists(source="pixiv")), 1)
+        self.assertEqual(self.db.get_unified_artists(source="atfbooru"), [])
+
     def test_legacy_migration_preserves_rows_and_backfills_links(self):
         db_path = self.tmp / "legacy.db"
         conn = sqlite3.connect(db_path)

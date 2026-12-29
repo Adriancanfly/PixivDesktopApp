@@ -139,6 +139,22 @@ class UnifiedGallerySmokeTests(unittest.TestCase):
             {("pixiv", 10), ("atfbooru", 10)},
         )
 
+    def test_source_filter_change_clears_tag_filters(self):
+        self.widget.selected_tags.add("pixiv-only")
+        self.widget.excluded_tags.add("old-excluded")
+        self.widget._update_active_tags_label()
+        self.assertTrue(self.widget.active_tags_label.text())
+
+        self.widget.source_combo.setCurrentIndex(
+            self.widget.source_combo.findData("pixiv")
+        )
+        self.app.processEvents()
+        self.assertEqual(self.widget.selected_tags, set())
+        self.assertEqual(self.widget.excluded_tags, set())
+        self.assertEqual(self.widget.active_tags_label.text(), "")
+        self.assertFalse(self.widget.clear_tags_btn.isVisible())
+        self.assertEqual(len(self.widget.current_results), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
