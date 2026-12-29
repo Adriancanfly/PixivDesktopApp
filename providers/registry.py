@@ -38,6 +38,6 @@ def create_default_registry(proxy: str = "", config=None) -> ProviderRegistry:
     可在构造函数中通过 SourceAccountConfig(config, source_id) 恢复会话。
     """
     registry = ProviderRegistry()
-    registry.register(PixivProvider(proxy=proxy))
+    registry.register(PixivProvider(proxy=proxy, config=config))
     registry.register(ATFBooruProvider(proxy=proxy, config=config))
     return registry

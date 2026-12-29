@@ -43,7 +43,7 @@ ORIENT_BADGE = {
 
 
 class _ThumbSignals(QObject):
-    loaded = Signal(int, int, QImage)  # gen_id, illust_id, QImage
+    loaded = Signal(int, str, int, QImage)  # gen_id, source, illust_id, QImage
 
 
 class _LocalThumbTask(QRunnable):
@@ -84,7 +84,7 @@ class _LocalThumbTask(QRunnable):
                     img.save(str(cache_file), "JPG", 85)
                 except Exception:
                     pass
-            self.signals.loaded.emit(self.gen_id, self.illust_id, img)
+            self.signals.loaded.emit(self.gen_id, self.source, self.illust_id, img)
         except Exception:
             return
 
@@ -106,6 +106,7 @@ class LocalIllustCard(LiquidGlassPanel):
             parent, radius=18, tone="card", blur=14, hoverable=True, object_name="card"
         )
         self.illust_id = illust["illust_id"]
+        self.source = str(illust.get("source") or "pixiv")
         self.artist_id = int(illust.get("artist_id", 0) or 0)
         self.artist_name = illust.get("artist_name", "") or "未知画师"
         self.is_bookmarked = bool(illust.get("is_bookmarked", 0))
@@ -124,6 +125,19 @@ class LocalIllustCard(LiquidGlassPanel):
         if cached_pixmap is not None and not cached_pixmap.isNull():
             self.set_pixmap(cached_pixmap)
         layout.addWidget(self.thumb_lbl)
+
+        # Small source badge keeps the origin visible in the unified gallery.
+        self.source_badge = QLabel(self.thumb_lbl)
+        self.source_badge.setObjectName("sourceBadge")
+        self.source_badge.setText(str(illust.get("_source_display_name") or self.source))
+        self.source_badge.setProperty("role", "hint")
+        self.source_badge.setStyleSheet(
+            "QLabel#sourceBadge { background: rgba(0, 0, 0, 150); "
+            "color: white; border-radius: 6px; padding: 2px 6px; }"
+        )
+        self.source_badge.adjustSize()
+        self.source_badge.move(6, 6)
+        self.source_badge.raise_()
 
         # Favorite heart floating on the bottom-right of the square artwork.
         self.heart_btn = QPushButton(self.thumb_lbl)
@@ -195,13 +209,13 @@ class LocalIllustCard(LiquidGlassPanel):
 class LocalGalleryWidget(QWidget):
     status_changed = Signal(str)
     progress_changed = Signal(int, int, str)
-    open_artist_online = Signal(int, str)
+    open_artist_online = Signal(str, int, str)
 
-    def __init__(self, db, client, config, parent=None):
+    def __init__(self, db, registry, config, parent=None):
         super().__init__(parent)
         self.db = db
-        self.client = client
-        self.source_id = getattr(client, "source_id", "pixiv") or "pixiv"
+        self.registry = registry
+        self._source_filter = str(config.get("local_source_filter", "all") or "all")
         self.config = config
         self.selected_tags: Set[str] = set()
         self.excluded_tags: Set[str] = set()
@@ -209,11 +223,15 @@ class LocalGalleryWidget(QWidget):
         self.current_page: int = 0
         self._has_next_page: bool = False
         self.card_widgets: List[LocalIllustCard] = []
-        self.cards_by_id: Dict[int, LocalIllustCard] = {}
-        self._mem_cache: "OrderedDict[int, QPixmap]" = OrderedDict()
+        self.cards_by_source_id: Dict[tuple[str, int], LocalIllustCard] = {}
+        # Keep the old attribute as a compatibility alias for callers that only
+        # inspect the current page; all internal lookups use composite keys.
+        self.cards_by_id = self.cards_by_source_id
+        self._mem_cache: "OrderedDict[tuple[str, int], QPixmap]" = OrderedDict()
         self._gen_id = 0
         self._tag_worker: Optional[UpdateTagsWorker] = None
         self._avatar_worker: Optional[AvatarBatchWorker] = None
+        self._avatar_workers: List[AvatarBatchWorker] = []
         self._bookmark_workers: List[BookmarkToggleWorker] = []
 
         # Multithreaded thumbnail pool (uses up to 6 worker threads)
@@ -232,27 +250,26 @@ class LocalGalleryWidget(QWidget):
         self._apply_capabilities()
         self.refresh_all()
 
-    def set_provider(self, provider):
-        """Switch the local library to the selected site/source."""
-        self.client = provider
-        self.source_id = getattr(provider, "source_id", "pixiv") or "pixiv"
-        self.selected_tags.clear()
-        self.excluded_tags.clear()
-        self._mem_cache.clear()
-        self.current_page = 0
-        self._gen_id += 1
-        self._apply_capabilities()
-        self._update_active_tags_label()
-        self.refresh_all()
+    def _selected_source(self):
+        return None if self._source_filter == "all" else self._source_filter
 
     def _apply_capabilities(self):
-        provider = self.client
-        supports_bookmarks = bool(provider and getattr(provider, "supports_bookmarks", False))
-        supports_tags = bool(provider and getattr(provider, "supports_tag_update", False))
+        source = self._selected_source()
+        provider = self.registry.get(source) if source else None
+        providers = [provider] if provider else self.registry.list_all()
+        supports_bookmarks = any(
+            bool(p and getattr(p, "supports_bookmarks", False)) for p in providers
+        )
+        supports_tags = bool(
+            provider
+            and getattr(provider, "supports_tag_update", False)
+            and getattr(provider, "is_logged_in", False)
+        )
         self.bookmark_filter_btn.setVisible(supports_bookmarks)
         if not supports_bookmarks:
             self.bookmark_filter_btn.setChecked(False)
         self.update_tags_btn.setVisible(supports_tags)
+        self.update_tags_btn.setEnabled(supports_tags)
         self.update_tags_btn.setToolTip("从当前站点重新拉取已下载作品的最新标签")
 
     def _build_ui(self):
@@ -274,6 +291,21 @@ class LocalGalleryWidget(QWidget):
         self.search_edit.setPlaceholderText("搜索标题、画师、ID 或标签…")
         self.search_edit.returnPressed.connect(lambda: self.refresh_gallery(reset_page=True))
         toolbar.addWidget(self.search_edit, 2)
+
+        self.source_combo = QComboBox()
+        self.source_combo.setMinimumWidth(120)
+        self.source_combo.addItem("来源：全部", "all")
+        for provider in self.registry.list_all():
+            self.source_combo.addItem(
+                f"来源：{provider.display_name}", provider.source_id
+            )
+        source_index = self.source_combo.findData(self._source_filter)
+        if source_index < 0:
+            self._source_filter = "all"
+            source_index = 0
+        self.source_combo.setCurrentIndex(source_index)
+        self.source_combo.currentIndexChanged.connect(self._on_source_filter_changed)
+        toolbar.addWidget(self.source_combo)
 
         self.orient_combo = QComboBox()
         self.orient_combo.addItem("方向：全部", "all")
@@ -405,18 +437,29 @@ class LocalGalleryWidget(QWidget):
         root.addWidget(splitter, 1)
 
     def refresh_all(self):
+        self._apply_capabilities()
         self.refresh_artists()
         self.refresh_tags_list()
         self.refresh_gallery(reset_page=False)
+
+    def _on_source_filter_changed(self, _index: int):
+        self._source_filter = str(self.source_combo.currentData() or "all")
+        self.config.set("local_source_filter", self._source_filter)
+        self.current_page = 0
+        self.selected_tags.clear()
+        self.excluded_tags.clear()
+        self._update_active_tags_label()
+        self._apply_capabilities()
+        self.refresh_all()
 
     def refresh_artists(self):
         current = self.artist_combo.currentData()
         self.artist_combo.blockSignals(True)
         self.artist_combo.clear()
         self.artist_combo.addItem("画师：全部", None)
-        for a in self.db.get_all_artists(source=self.source_id):
-            self.artist_combo.addItem(f"{a['name']} ({a['cnt']})", a["artist_id"])
-            if current is not None and a["artist_id"] == current:
+        for a in self.db.get_unified_artists(source=self._selected_source()):
+            self.artist_combo.addItem(f"{a['name']} ({a['count']})", a["canonical_key"])
+            if current is not None and a["canonical_key"] == current:
                 self.artist_combo.setCurrentIndex(self.artist_combo.count() - 1)
         self.artist_combo.blockSignals(False)
 
@@ -437,7 +480,9 @@ class LocalGalleryWidget(QWidget):
 
     def refresh_tags_list(self):
         search = self.tag_search_edit.text().strip()
-        tags = self.db.get_all_tags(search=search, limit=400, source=self.source_id)
+        tags = self.db.get_all_tags(
+            search=search, limit=400, source=self._selected_source()
+        )
         self.tag_list.clear()
         for t in tags:
             item = QListWidgetItem()
@@ -484,7 +529,7 @@ class LocalGalleryWidget(QWidget):
             self.current_page = 0
 
         orientation = self.orient_combo.currentData() or "all"
-        artist_id = self.artist_combo.currentData()
+        canonical_artist = self.artist_combo.currentData()
         sort_by = self.sort_combo.currentData() or "downloaded_desc"
         keyword = self.search_edit.text().strip()
         include_r18 = bool(self.config.get("show_r18", True))
@@ -494,14 +539,14 @@ class LocalGalleryWidget(QWidget):
             selected_tags=list(self.selected_tags) if self.selected_tags else None,
             excluded_tags=list(self.excluded_tags) if self.excluded_tags else None,
             orientation=orientation,
-            artist_id=artist_id,
+            canonical_artist=canonical_artist,
             keyword=keyword,
             sort_by=sort_by,
             include_r18=include_r18,
             only_bookmarked=self.bookmark_filter_btn.isChecked(),
             limit=PAGE_SIZE + 1,
             offset=offset,
-            source=self.source_id,
+            source=self._selected_source(),
         )
         # Clamp to the last valid page if filters/downloads changed the total count.
         if not rows and self.current_page > 0:
@@ -511,7 +556,7 @@ class LocalGalleryWidget(QWidget):
         self._has_next_page = len(rows) > PAGE_SIZE
         self.current_results = rows[:PAGE_SIZE]
 
-        stats = self.db.get_stats(source=self.source_id)
+        stats = self.db.get_stats(source=self._selected_source())
         self.stats_label.setText(
             f"本页 {len(self.current_results)} 件 | 本地总计 {stats['illusts']} 作品 / "
             f"{stats['images']} 张图片（横图 {stats['landscape']} · 竖图 {stats['portrait']} · 方图 {stats['square']}）"
@@ -537,9 +582,9 @@ class LocalGalleryWidget(QWidget):
         self._gen_id += 1
         current_gen = self._gen_id
         self._pool.clear()
-        old_avatar_worker = self._avatar_worker
+        old_avatar_workers = list(self._avatar_workers)
         self._avatar_worker = None
-        if old_avatar_worker is not None:
+        for old_avatar_worker in old_avatar_workers:
             try:
                 old_avatar_worker.stop()
             except RuntimeError:
@@ -551,7 +596,7 @@ class LocalGalleryWidget(QWidget):
                 item.widget().hide()
                 item.widget().deleteLater()
         self.card_widgets.clear()
-        self.cards_by_id.clear()
+        self.cards_by_source_id.clear()
 
         if not self.current_results:
             self.grid_layout.setAlignment(Qt.AlignCenter)
@@ -577,33 +622,51 @@ class LocalGalleryWidget(QWidget):
 
         avail_w = max(240, self.scroll.viewport().width() - 24)
         cols = max(1, avail_w // 222)
-        need_avatars: Dict[int, str] = {}
+        need_avatars: Dict[tuple[str, int], str] = {}
 
         for idx, il in enumerate(self.current_results):
             iid = il["illust_id"]
-            cached_pm = self._mem_cache.get(iid)
+            source = str(il.get("source") or "pixiv")
+            key = (source, iid)
+            provider = self.registry.get(source)
+            il["_source_display_name"] = (
+                getattr(provider, "display_name", "") or source
+            )
+            cached_pm = self._mem_cache.get(key)
             if cached_pm is not None:
-                self._mem_cache.move_to_end(iid)
+                self._mem_cache.move_to_end(key)
             card = LocalIllustCard(
                 il, cached_pixmap=cached_pm,
-                show_bookmark=bool(self.client and getattr(self.client, "supports_bookmarks", False)),
+                show_bookmark=bool(
+                    provider and getattr(provider, "supports_bookmarks", False)
+                ),
             )
-            card.clicked.connect(self._open_viewer)
-            card.bookmark_clicked.connect(self._toggle_local_bookmark)
-            card.artist_clicked.connect(lambda aid, name: self.open_artist_online.emit(aid, name))
+            card.clicked.connect(
+                lambda _iid, src=source: self._open_viewer(src, _iid)
+            )
+            card.bookmark_clicked.connect(
+                lambda _iid, state, src=source: self._toggle_local_bookmark(
+                    src, _iid, state
+                )
+            )
+            card.artist_clicked.connect(
+                lambda aid, name, src=source: self.open_artist_online.emit(
+                    src, aid, name
+                )
+            )
             aid = card.artist_id
             avatar_path = None
-            if self.client is not None and aid:
+            if provider is not None and aid:
                 try:
-                    avatar_path = self.client.get_cached_avatar_path(aid)
+                    avatar_path = provider.get_cached_avatar_path(aid)
                 except Exception:
                     avatar_path = None
             if avatar_path:
                 card.set_avatar(str(avatar_path))
-            elif aid and aid not in need_avatars:
-                need_avatars[aid] = card.artist_name
+            elif provider is not None and aid and (source, aid) not in need_avatars:
+                need_avatars[(source, aid)] = card.artist_name
             self.card_widgets.append(card)
-            self.cards_by_id[iid] = card
+            self.cards_by_source_id[key] = card
             self.grid_layout.addWidget(card, idx // cols, idx % cols)
 
             if cached_pm is None and il.get("cover_path"):
@@ -613,50 +676,63 @@ class LocalGalleryWidget(QWidget):
                 )
                 self._pool.start(task)
 
-        if need_avatars and self.client is not None:
-            artists = [
-                {"artist_id": aid, "avatar_url": "", "name": name}
-                for aid, name in need_avatars.items()
-            ]
-            worker = AvatarBatchWorker(self.client, artists, max_workers=4)
-            self._avatar_worker = worker
+        self._avatar_workers = []
+        grouped_avatars: Dict[str, List[dict]] = {}
+        for (source, artist_id), name in need_avatars.items():
+            grouped_avatars.setdefault(source, []).append(
+                {"artist_id": artist_id, "avatar_url": "", "name": name}
+            )
+        for source, artists in grouped_avatars.items():
+            provider = self.registry.get(source)
+            if provider is None:
+                continue
+            worker = AvatarBatchWorker(provider, artists, max_workers=4)
+            self._avatar_workers.append(worker)
             worker.avatar_ready.connect(
-                lambda aid, path, g=current_gen: self._on_avatar_loaded(g, aid, path)
+                lambda aid, path, g=current_gen, src=source: self._on_avatar_loaded(
+                    g, src, aid, path
+                )
             )
             worker.start()
+        self._avatar_worker = self._avatar_workers[0] if self._avatar_workers else None
 
-    def _on_avatar_loaded(self, gen_id: int, artist_id: int, path: str):
+    def _on_avatar_loaded(self, gen_id: int, source: str, artist_id: int, path: str):
         if gen_id != self._gen_id:
             return
         for card in self.card_widgets:
             try:
-                if card.artist_id == artist_id:
+                if card.source == source and card.artist_id == artist_id:
                     card.set_avatar(path)
             except RuntimeError:
                 pass
 
-    def _toggle_local_bookmark(self, illust_id: int, target_state: bool):
-        if self.client is None or not getattr(self.client, "supports_bookmarks", False):
+    def _toggle_local_bookmark(self, source: str, illust_id: int, target_state: bool):
+        provider = self.registry.get(source)
+        if provider is None or not getattr(provider, "supports_bookmarks", False):
             return
-        if not getattr(self.client, "is_logged_in", False):
+        if not getattr(provider, "is_logged_in", False):
             info(self, "需要登录", "请先登录当前站点后再同步收藏状态。")
             return
-        worker = BookmarkToggleWorker(self.client, self.db, illust_id, bool(target_state))
+        worker = BookmarkToggleWorker(provider, self.db, illust_id, bool(target_state))
         self._bookmark_workers.append(worker)
-        worker.finished_ok.connect(self._on_local_bookmark_ok)
+        worker.finished_ok.connect(
+            lambda iid, state, src=source: self._on_local_bookmark_ok(
+                src, iid, state
+            )
+        )
         worker.failed.connect(lambda err: error(self, "收藏失败", err))
         worker.finished.connect(lambda w=worker: self._release_bookmark_worker(w))
         worker.start()
 
-    def _on_local_bookmark_ok(self, illust_id: int, new_state: bool):
-        card = self.cards_by_id.get(illust_id)
+    def _on_local_bookmark_ok(self, source: str, illust_id: int, new_state: bool):
+        card = self.cards_by_source_id.get((source, illust_id))
         if card is not None:
             try:
                 card.set_bookmarked(new_state)
             except RuntimeError:
                 pass
         for il in self.current_results:
-            if il.get("illust_id") == illust_id:
+            if il.get("source") == source and il.get("illust_id") == illust_id:
                 il["is_bookmarked"] = 1 if new_state else 0
         if self.bookmark_filter_btn.isChecked():
             self.refresh_gallery(reset_page=False)
@@ -672,17 +748,20 @@ class LocalGalleryWidget(QWidget):
         except RuntimeError:
             pass
 
-    def _on_thumb_loaded(self, gen_id: int, illust_id: int, qimg: QImage):
+    def _on_thumb_loaded(
+        self, gen_id: int, source: str, illust_id: int, qimg: QImage
+    ):
         if gen_id != self._gen_id:
             return
         pm = QPixmap.fromImage(qimg)
         if pm.isNull():
             return
-        self._mem_cache[illust_id] = pm
-        self._mem_cache.move_to_end(illust_id)
+        key = (source, illust_id)
+        self._mem_cache[key] = pm
+        self._mem_cache.move_to_end(key)
         while len(self._mem_cache) > MEMORY_CACHE_MAX:
             self._mem_cache.popitem(last=False)
-        card = self.cards_by_id.get(illust_id)
+        card = self.cards_by_source_id.get(key)
         if card is not None:
             card.set_pixmap(pm)
 
@@ -699,21 +778,26 @@ class LocalGalleryWidget(QWidget):
         if self.card_widgets:
             self._resize_timer.start()
 
-    def _open_viewer(self, illust_id: int):
-        detail = self.db.get_illust_detail(illust_id, source=self.source_id)
+    def _open_viewer(self, source: str, illust_id: int):
+        detail = self.db.get_illust_detail(illust_id, source=source)
         if not detail:
             return
-        dlg = ImageViewerDialog(detail, self.client, self.db, self)
+        provider = self.registry.get(source)
+        dlg = ImageViewerDialog(detail, provider, self.db, self)
         dlg.tags_updated.connect(lambda _id: self.refresh_all())
         dlg.bookmark_changed.connect(lambda _id, _st: self.refresh_gallery(reset_page=False))
-        dlg.artist_requested.connect(lambda aid, name: self.open_artist_online.emit(aid, name))
+        dlg.artist_requested.connect(
+            lambda aid, name: self.open_artist_online.emit(source, aid, name)
+        )
         dlg.tag_clicked.connect(self._search_tag_locally)
         dlg.exec()
 
     def start_update_tags(self):
-        if self.client is None or not getattr(self.client, "supports_tag_update", False):
+        source = self._selected_source()
+        provider = self.registry.get(source) if source else None
+        if provider is None or not getattr(provider, "supports_tag_update", False):
             return
-        if not self.client.is_logged_in:
+        if not getattr(provider, "is_logged_in", False):
             info(self, "需要登录", "请先登录当前站点后再更新标签。")
             return
         if self._tag_worker and self._tag_worker.isRunning():
@@ -721,7 +805,7 @@ class LocalGalleryWidget(QWidget):
             self.update_tags_btn.setText("更新标签")
             return
 
-        ids = self.db.get_all_illust_ids(source=self.source_id)
+        ids = self.db.get_all_illust_ids(source=source)
         if not ids:
             info(self, "提示", "本地还没有已下载的作品可更新标签。")
             return
@@ -729,7 +813,7 @@ class LocalGalleryWidget(QWidget):
         if not ask(
             self,
             "更新标签",
-            f"确定从 {getattr(self.client, 'display_name', self.source_id)} 重新拉取全部已下载作品（{len(ids)} 件）的最新标签吗？",
+            f"确定从 {getattr(provider, 'display_name', source)} 重新拉取全部已下载作品（{len(ids)} 件）的最新标签吗？",
             ok_text="开始更新",
         ):
             return
@@ -737,7 +821,7 @@ class LocalGalleryWidget(QWidget):
         delay = float(self.config.get("request_delay_sec", 0.45))
         self.update_tags_btn.setText("停止更新")
         self._tag_worker = UpdateTagsWorker(
-            self.client, self.db, ids, delay=delay, source=self.source_id
+            provider, self.db, ids, delay=delay, source=source
         )
         self._tag_worker.progress.connect(
             lambda cur, tot, msg: self.progress_changed.emit(cur, tot, msg)
@@ -763,7 +847,7 @@ class LocalGalleryWidget(QWidget):
         worker = self._tag_worker
         if worker is not None and worker.isRunning():
             return True
-        if self._avatar_worker is not None and self._avatar_worker.isRunning():
+        if any(worker.isRunning() for worker in self._avatar_workers):
             return True
         return self._pool.activeThreadCount() > 0
 
@@ -776,6 +860,13 @@ class LocalGalleryWidget(QWidget):
         if self._avatar_worker is not None and self._avatar_worker.isRunning():
             self._avatar_worker.stop()
             self._avatar_worker.wait(timeout_ms)
+        for aw in list(self._avatar_workers):
+            try:
+                aw.stop()
+                if aw.isRunning():
+                    aw.wait(timeout_ms)
+            except RuntimeError:
+                pass
         for bw in list(self._bookmark_workers):
             try:
                 if bw.isRunning():

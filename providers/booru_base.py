@@ -10,6 +10,7 @@ import requests
 from PIL import Image
 
 import config as _cfg
+import library_service
 from providers.base import (
     BaseSourceProvider, FeedMode, ProviderError, UnavailableIllustError,
 )
@@ -49,6 +50,7 @@ class BooruProviderBase(BaseSourceProvider):
     supports_tag_update = False
 
     def __init__(self, proxy: str = "", config=None):
+        self._config = config
         self._session = requests.Session()
         self._session.headers.update({
             "User-Agent": USER_AGENT,
@@ -235,6 +237,13 @@ class BooruProviderBase(BaseSourceProvider):
             self._artist_tags[aid] = tag
         return aid
 
+    def register_artist(self, artist_id: int, artist_name: str = "", artist_account: str = ""):
+        tag = (artist_account or "").strip().lower().replace(" ", "_")
+        if not tag and artist_name:
+            tag = artist_name.strip().lower().replace(" ", "_")
+        if tag and int(artist_id or 0):
+            self._artist_tags[int(artist_id)] = tag
+
     def resolve_artist_tag(self, artist_id, artist_name: str = "") -> str:
         tag = self._artist_tags.get(int(artist_id or 0), "")
         if not tag and artist_name:
@@ -257,6 +266,13 @@ class BooruProviderBase(BaseSourceProvider):
         illust = dict(illust)
         illust["source"] = self.source_id
         iid = int(illust["illust_id"])
+        links = library_service.resolve_work_links(db, self, illust)
+        decision = library_service.precheck_exact_duplicate(
+            db, self.source_id, illust, links, self._config
+        )
+        if decision and decision["action"] == "skip":
+            return 0, 1
+
         urls = [u for u in (illust.get("original_urls") or []) if u]
         if not urls and illust.get("large_url"):
             urls = [illust["large_url"]]
@@ -268,11 +284,22 @@ class BooruProviderBase(BaseSourceProvider):
         target_dir = Path(download_dir) / self.source_id / artist_folder
         target_dir.mkdir(parents=True, exist_ok=True)
         db.upsert_illust(illust, illust.get("tags", []), source=self.source_id)
+        # Foreign keys are enforced: write work_links only after the parent
+        # illusts row exists.
+        library_service.record_work_links_for(db, self, illust, links=links)
         downloaded = skipped = 0
         for idx, url in enumerate(urls):
             if stop_check and stop_check():
                 break
             if skip_existing and db.has_image(iid, idx, source=self.source_id):
+                skipped += 1
+                continue
+            if (
+                library_service.get_auto_skip(self._config)
+                and library_service.is_page_suppressed(
+                    db, self.source_id, iid, idx, links=links
+                )
+            ):
                 skipped += 1
                 continue
             ext = Path(urlparse(url).path).suffix.lower() or ".jpg"
@@ -291,6 +318,23 @@ class BooruProviderBase(BaseSourceProvider):
                     w, h = illust.get("width", 0), illust.get("height", 0)
                 db.upsert_image(iid, idx, str(file_path), url, w, h,
                                 file_path.stat().st_size, source=self.source_id)
+                result = library_service.register_saved_image(
+                    db, self.source_id, iid, idx, str(file_path), self._config
+                )
+                if (
+                    int(illust.get("page_count", 1) or 1) > 1
+                    or not library_service.get_auto_skip(self._config)
+                ):
+                    library_service.record_exact_link_pair(
+                        db, self.source_id, iid, idx, None, links
+                    )
+                if self._config is not None:
+                    try:
+                        library_service.resolve_artist_links_for_illust(
+                            db, self, illust
+                        )
+                    except Exception:
+                        pass
                 skipped += 1
                 continue
 
@@ -307,7 +351,27 @@ class BooruProviderBase(BaseSourceProvider):
                 w, h = illust.get("width", 0), illust.get("height", 0)
             db.upsert_image(iid, idx, str(file_path), url, w, h, len(data),
                             source=self.source_id)
-            downloaded += 1
+            result = library_service.register_saved_image(
+                db, self.source_id, iid, idx, str(file_path), self._config
+            )
+            if (
+                int(illust.get("page_count", 1) or 1) > 1
+                or not library_service.get_auto_skip(self._config)
+            ):
+                library_service.record_exact_link_pair(
+                    db, self.source_id, iid, idx, None, links
+                )
+            if self._config is not None:
+                try:
+                    library_service.resolve_artist_links_for_illust(
+                        db, self, illust
+                    )
+                except Exception:
+                    pass
+            if result["deleted"]:
+                skipped += 1
+            else:
+                downloaded += 1
             if delay > 0 and idx < len(urls) - 1:
                 time.sleep(delay)
 

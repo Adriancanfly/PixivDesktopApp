@@ -1,7 +1,8 @@
 import json
+import re
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS artists (
     is_followed INTEGER NOT NULL DEFAULT 0,
     exclude_auto_download INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT '',
+    links_checked_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (source, artist_id)
 );
 
@@ -40,6 +42,7 @@ CREATE TABLE IF NOT EXISTS illusts (
     is_bookmarked INTEGER NOT NULL DEFAULT 0,
     downloaded_at TEXT NOT NULL DEFAULT '',
     tags_updated_at TEXT NOT NULL DEFAULT '',
+    origin_url TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (source, illust_id)
 );
 
@@ -104,6 +107,95 @@ CREATE TABLE IF NOT EXISTS failed_downloads (
     last_attempt_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (source, illust_id)
 );
+
+CREATE TABLE IF NOT EXISTS work_links (
+    source TEXT NOT NULL,
+    illust_id INTEGER NOT NULL,
+    link_type TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source, illust_id, link_type, external_id),
+    FOREIGN KEY (source, illust_id) REFERENCES illusts(source, illust_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_work_links_external
+    ON work_links(link_type, external_id);
+
+CREATE TABLE IF NOT EXISTS artist_links (
+    source TEXT NOT NULL,
+    artist_id INTEGER NOT NULL,
+    link_type TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source, artist_id, link_type, external_id),
+    FOREIGN KEY (source, artist_id) REFERENCES artists(source, artist_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_artist_links_external
+    ON artist_links(link_type, external_id);
+
+CREATE TABLE IF NOT EXISTS image_hashes (
+    source TEXT NOT NULL,
+    illust_id INTEGER NOT NULL,
+    page_index INTEGER NOT NULL,
+    sha256 TEXT NOT NULL DEFAULT '',
+    phash TEXT NOT NULL DEFAULT '',
+    dhash TEXT NOT NULL DEFAULT '',
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    aspect REAL NOT NULL DEFAULT 0,
+    computed_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source, illust_id, page_index),
+    FOREIGN KEY (source, illust_id) REFERENCES illusts(source, illust_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS duplicate_pairs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_a TEXT NOT NULL,
+    illust_a INTEGER NOT NULL,
+    page_a INTEGER NOT NULL,
+    source_b TEXT NOT NULL,
+    illust_b INTEGER NOT NULL,
+    page_b INTEGER NOT NULL,
+    distance INTEGER NOT NULL DEFAULT 0,
+    aspect_delta REAL NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT 'scan',
+    fresh_source TEXT,
+    fresh_illust INTEGER,
+    fresh_page INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL DEFAULT '',
+    UNIQUE (source_a, illust_a, page_a, source_b, illust_b, page_b)
+);
+
+CREATE INDEX IF NOT EXISTS idx_duplicate_pairs_status
+    ON duplicate_pairs(status, origin, created_at);
+
+CREATE TABLE IF NOT EXISTS duplicate_suppressions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    illust_id INTEGER NOT NULL,
+    page_index INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    kept_source TEXT,
+    kept_illust_id INTEGER,
+    kept_page_index INTEGER,
+    sha256 TEXT NOT NULL DEFAULT '',
+    phash TEXT NOT NULL DEFAULT '',
+    external_type TEXT,
+    external_id TEXT,
+    created_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_duplicate_suppressions_ref
+    ON duplicate_suppressions(source, illust_id);
+CREATE INDEX IF NOT EXISTS idx_duplicate_suppressions_external
+    ON duplicate_suppressions(external_type, external_id);
+CREATE INDEX IF NOT EXISTS idx_duplicate_suppressions_sha256
+    ON duplicate_suppressions(sha256);
 """
 
 
@@ -162,9 +254,29 @@ class Database:
                 self._migrate_legacy_schema(conn)
             else:
                 conn.executescript(_SCHEMA_SQL)
+                self._ensure_additive_columns(conn)
+            self._backfill_external_links(conn)
         finally:
+            # ``PRAGMA foreign_keys`` is a no-op inside a transaction.  The
+            # schema creation / backfill above opens an implicit transaction,
+            # so commit first and only then re-enable enforcement.  Otherwise
+            # foreign keys would silently stay disabled for the whole process.
+            conn.commit()
             conn.execute("PRAGMA foreign_keys = ON;")
         conn.commit()
+        if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            raise RuntimeError("SQLite foreign key enforcement could not be enabled")
+
+    @staticmethod
+    def _ensure_additive_columns(conn: sqlite3.Connection):
+        if "origin_url" not in Database._table_columns(conn, "illusts"):
+            conn.execute(
+                "ALTER TABLE illusts ADD COLUMN origin_url TEXT NOT NULL DEFAULT ''"
+            )
+        if "links_checked_at" not in Database._table_columns(conn, "artists"):
+            conn.execute(
+                "ALTER TABLE artists ADD COLUMN links_checked_at TEXT NOT NULL DEFAULT ''"
+            )
 
     def _migrate_legacy_schema(self, conn: sqlite3.Connection):
         """Migrate pre-multi-source databases (no ``source`` column) in place.
@@ -237,7 +349,45 @@ class Database:
         for table in legacy_tables:
             if self._table_exists(conn, f"{table}__legacy"):
                 conn.execute(f"DROP TABLE {table}__legacy")
+
         conn.commit()
+
+    @staticmethod
+    def _backfill_external_links(conn: sqlite3.Connection):
+        """Idempotently derive external links from all existing artwork rows."""
+        now = datetime.now().isoformat(timespec="seconds")
+        conn.execute(
+            "INSERT OR IGNORE INTO artist_links "
+            "(source, artist_id, link_type, external_id, url, updated_at) "
+            "SELECT 'pixiv', artist_id, 'pixiv_user', CAST(artist_id AS TEXT), "
+            "'https://www.pixiv.net/users/' || artist_id, ? "
+            "FROM artists WHERE source='pixiv'",
+            (now,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO work_links "
+            "(source, illust_id, link_type, external_id, url, updated_at) "
+            "SELECT 'pixiv', illust_id, 'pixiv_illust', CAST(illust_id AS TEXT), "
+            "'https://www.pixiv.net/artworks/' || illust_id, ? "
+            "FROM illusts WHERE source='pixiv'",
+            (now,),
+        )
+        pixiv_artwork_re = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?artworks/(\d+)", re.I)
+        for row in conn.execute(
+            "SELECT source, illust_id, caption FROM illusts "
+            "WHERE source != 'pixiv' AND caption != ''"
+        ).fetchall():
+            for match in pixiv_artwork_re.finditer(row["caption"] or ""):
+                external_id = match.group(1)
+                conn.execute(
+                    "INSERT OR IGNORE INTO work_links "
+                    "(source, illust_id, link_type, external_id, url, updated_at) "
+                    "VALUES (?, ?, 'pixiv_illust', ?, ?, ?)",
+                    (
+                        row["source"], row["illust_id"], external_id,
+                        f"https://www.pixiv.net/artworks/{external_id}", now,
+                    ),
+                )
 
     @staticmethod
     def calc_orientation(width: int, height: int) -> str:
@@ -285,7 +435,7 @@ class Database:
         conn = self._conn()
         cols = ("source, illust_id, artist_id, title, type, create_date, page_count, "
                 "width, height, orientation, total_bookmarks, total_view, sanity_level, "
-                "x_restrict, caption, is_bookmarked, downloaded_at, tags_updated_at")
+                "x_restrict, caption, is_bookmarked, downloaded_at, tags_updated_at, origin_url")
         vals = (source, int(illust["illust_id"]), art, illust.get("title", ""),
                 illust.get("type", "illust"), illust.get("create_date", ""),
                 int(illust.get("page_count", 1) or 1), w, h, self.calc_orientation(w, h),
@@ -293,7 +443,8 @@ class Database:
                 int(illust.get("total_view", 0) or 0),
                 int(illust.get("sanity_level", 2) or 2),
                 int(illust.get("x_restrict", 0) or 0), illust.get("caption", ""),
-                1 if illust.get("is_bookmarked") else 0, now, now)
+                1 if illust.get("is_bookmarked") else 0, now, now,
+                illust.get("origin_url", "") or "")
         sql = f"INSERT INTO illusts ({cols}) VALUES ({','.join('?' * len(vals))}) "
         sql += "ON CONFLICT(source, illust_id) DO UPDATE SET "
         upd = [c.strip() for c in cols.split(",")
@@ -416,19 +567,34 @@ class Database:
     def query_illusts(self, selected_tags=None, excluded_tags=None, orientation="all",
                       artist_id=None, keyword="", sort_by="date_desc",
                       include_r18=True, only_bookmarked=False, limit=500, offset=0,
-                      source=DEFAULT_SOURCE):
-        source = self._norm_source(source)
+                      source=DEFAULT_SOURCE, canonical_artist=None):
         conn = self._conn()
-        clauses = ["i.source = ?",
-                   "EXISTS (SELECT 1 FROM images im WHERE im.source=i.source "
+        clauses = ["EXISTS (SELECT 1 FROM images im WHERE im.source=i.source "
                    "AND im.illust_id=i.illust_id)"]
-        params = [source]
+        params = []
+        if source is None:
+            clauses.insert(0, "1=1")
+        else:
+            source = self._norm_source(source)
+            clauses.insert(0, "i.source = ?")
+            params.append(source)
         if orientation in ("landscape", "portrait", "square"):
             clauses.append("i.orientation = ?")
             params.append(orientation)
         if artist_id is not None:
             clauses.append("i.artist_id = ?")
             params.append(artist_id)
+        if canonical_artist is not None:
+            members = self._canonical_artist_members(canonical_artist, source=source)
+            if not members:
+                clauses.append("0=1")
+            else:
+                placeholders = ",".join("?" for _ in members)
+                clauses.append(
+                    "(i.source || ':' || CAST(i.artist_id AS TEXT)) "
+                    f"IN ({placeholders})"
+                )
+                params.extend(f"{src}:{aid}" for src, aid in members)
         if not include_r18:
             clauses.append("i.x_restrict = 0")
         if only_bookmarked:
@@ -478,19 +644,23 @@ class Database:
                 "SELECT t.name, t.translated_name FROM tags t "
                 "JOIN illust_tags it ON it.tag_id=t.id "
                 "WHERE it.source=? AND it.illust_id=? ORDER BY t.name COLLATE NOCASE ASC",
-                (source, d["illust_id"]),
+                (d["source"], d["illust_id"]),
             ).fetchall()
             d["tags"] = [dict(t) for t in rows]
             results.append(d)
         return results
 
     def get_all_tags(self, search="", limit=300, source=DEFAULT_SOURCE):
-        source = self._norm_source(source)
         conn = self._conn()
         base = ("SELECT t.name, t.translated_name, COUNT(it.illust_id) AS cnt "
-                "FROM tags t JOIN illust_tags it ON it.tag_id=t.id "
-                "WHERE it.source=? ")
-        params = [source]
+                "FROM tags t JOIN illust_tags it ON it.tag_id=t.id ")
+        params = []
+        if source is None:
+            base += "WHERE 1=1 "
+        else:
+            source = self._norm_source(source)
+            base += "WHERE it.source=? "
+            params.append(source)
         if search.strip():
             like = f"%{search.strip()}%"
             base += "AND (t.name LIKE ? OR t.translated_name LIKE ?) "
@@ -500,29 +670,576 @@ class Database:
         return [dict(r) for r in conn.execute(base, params).fetchall()]
 
     def get_all_artists(self, source=DEFAULT_SOURCE):
-        source = self._norm_source(source)
+        params = []
+        where = "1=1"
+        if source is not None:
+            source = self._norm_source(source)
+            where = "a.source=?"
+            params.append(source)
         rows = self._conn().execute(
-            "SELECT a.artist_id, a.name, COUNT(i.illust_id) AS cnt FROM artists a "
+            "SELECT a.source, a.artist_id, a.name, COUNT(i.illust_id) AS cnt FROM artists a "
             "JOIN illusts i ON i.source=a.source AND i.artist_id=a.artist_id "
-            "WHERE a.source=? GROUP BY a.artist_id ORDER BY cnt DESC, a.name COLLATE NOCASE ASC",
-            (source,),
+            f"WHERE {where} GROUP BY a.source, a.artist_id "
+            "ORDER BY cnt DESC, a.name COLLATE NOCASE ASC",
+            params,
         ).fetchall()
         return [dict(r) for r in rows]
 
     def get_stats(self, source=DEFAULT_SOURCE):
+        conn = self._conn()
+        params = []
+        where = "1=1"
+        if source is not None:
+            source = self._norm_source(source)
+            where = "source=?"
+            params.append(source)
+        def one(sql):
+            return conn.execute(sql.format(where=where), params).fetchone()[0]
+        return {
+            "illusts": one("SELECT COUNT(*) FROM illusts WHERE {where}"),
+            "images": one("SELECT COUNT(*) FROM images WHERE {where}"),
+            "tags": one("SELECT COUNT(DISTINCT tag_id) FROM illust_tags WHERE {where}"),
+            "artists": one(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT source, artist_id "
+                "FROM illusts WHERE {where})"
+            ),
+            "landscape": one("SELECT COUNT(*) FROM illusts WHERE {where} AND orientation='landscape'"),
+            "portrait": one("SELECT COUNT(*) FROM illusts WHERE {where} AND orientation='portrait'"),
+            "square": one("SELECT COUNT(*) FROM illusts WHERE {where} AND orientation='square'"),
+        }
+
+    def record_work_links(self, source, illust_id, links):
+        source = self._norm_source(source)
+        now = datetime.now().isoformat(timespec="seconds")
+        conn = self._conn()
+        conn.execute(
+            "DELETE FROM work_links WHERE source=? AND illust_id=?",
+            (source, int(illust_id)),
+        )
+        seen = set()
+        for link in links or []:
+            link_type = str(link.get("link_type") or "").strip()
+            external_id = str(link.get("external_id") or "").strip()
+            if not link_type or not external_id or (link_type, external_id) in seen:
+                continue
+            seen.add((link_type, external_id))
+            conn.execute(
+                "INSERT INTO work_links "
+                "(source, illust_id, link_type, external_id, url, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (source, int(illust_id), link_type, external_id,
+                 str(link.get("url") or ""), now),
+            )
+        conn.commit()
+
+    def get_work_links(self, source, illust_id):
+        source = self._norm_source(source)
+        rows = self._conn().execute(
+            "SELECT link_type, external_id, url FROM work_links "
+            "WHERE source=? AND illust_id=? ORDER BY link_type, external_id",
+            (source, int(illust_id)),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def find_works_by_link(self, link_type, external_id, exclude_source=None,
+                           exclude_illust_id=None):
+        params = [link_type, str(external_id)]
+        clauses = ["wl.link_type=?", "wl.external_id=?"]
+        if exclude_source is not None and exclude_illust_id is not None:
+            clauses.append("NOT (wl.source=? AND wl.illust_id=?)")
+            params.extend([self._norm_source(exclude_source), int(exclude_illust_id)])
+        elif exclude_source is not None:
+            clauses.append("wl.source != ?")
+            params.append(self._norm_source(exclude_source))
+        elif exclude_illust_id is not None:
+            clauses.append("wl.illust_id != ?")
+            params.append(int(exclude_illust_id))
+        rows = self._conn().execute(
+            "SELECT DISTINCT wl.source, wl.illust_id, i.artist_id, i.title, i.page_count, "
+            "(SELECT im.file_path FROM images im "
+            " WHERE im.source=i.source AND im.illust_id=i.illust_id "
+            " ORDER BY im.page_index LIMIT 1) AS file_path "
+            "FROM work_links wl JOIN illusts i "
+            "ON i.source=wl.source AND i.illust_id=wl.illust_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY wl.source, wl.illust_id",
+            params,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_artist_links(self, source, artist_id, links):
+        source = self._norm_source(source)
+        now = datetime.now().isoformat(timespec="seconds")
+        conn = self._conn()
+        conn.execute(
+            "INSERT OR IGNORE INTO artists (source, artist_id) VALUES (?, ?)",
+            (source, int(artist_id)),
+        )
+        conn.execute(
+            "DELETE FROM artist_links WHERE source=? AND artist_id=?",
+            (source, int(artist_id)),
+        )
+        seen = set()
+        for link in links or []:
+            link_type = str(link.get("link_type") or "").strip()
+            external_id = str(link.get("external_id") or "").strip()
+            if not link_type or not external_id or (link_type, external_id) in seen:
+                continue
+            seen.add((link_type, external_id))
+            conn.execute(
+                "INSERT INTO artist_links "
+                "(source, artist_id, link_type, external_id, url, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (source, int(artist_id), link_type, external_id,
+                 str(link.get("url") or ""), now),
+            )
+        conn.commit()
+
+    def get_artist_links(self, source, artist_id):
+        source = self._norm_source(source)
+        rows = self._conn().execute(
+            "SELECT link_type, external_id, url FROM artist_links "
+            "WHERE source=? AND artist_id=? ORDER BY link_type, external_id",
+            (source, int(artist_id)),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_artist_links_checked(self, source, artist_id):
+        source = self._norm_source(source)
+        now = datetime.now().isoformat(timespec="seconds")
+        conn = self._conn()
+        conn.execute(
+            "INSERT OR IGNORE INTO artists (source, artist_id) VALUES (?, ?)",
+            (source, int(artist_id)),
+        )
+        conn.execute(
+            "UPDATE artists SET links_checked_at=? WHERE source=? AND artist_id=?",
+            (now, source, int(artist_id)),
+        )
+        conn.commit()
+
+    def artists_needing_links(self, source, cooldown_hours=24):
+        source = self._norm_source(source)
+        cutoff = (datetime.now() - timedelta(hours=float(cooldown_hours))).isoformat(
+            timespec="seconds"
+        )
+        rows = self._conn().execute(
+            "SELECT * FROM artists WHERE source=? "
+            "AND (links_checked_at='' OR links_checked_at IS NULL OR links_checked_at < ?) "
+            "ORDER BY artist_id",
+            (source, cutoff),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def artist_exists(self, source, artist_id) -> bool:
+        """Return whether an artist row exists for ``source``/``artist_id``."""
+        source = self._norm_source(source)
+        row = self._conn().execute(
+            "SELECT 1 FROM artists WHERE source=? AND artist_id=?",
+            (source, int(artist_id)),
+        ).fetchone()
+        return row is not None
+
+    def _canonical_artist_map(self, source=None):
+        conn = self._conn()
+        params = []
+        where = "1=1"
+        if source is not None:
+            source = self._norm_source(source)
+            where = "a.source=?"
+            params.append(source)
+        artist_rows = conn.execute(
+            "SELECT a.source, a.artist_id FROM artists a "
+            f"WHERE {where} ORDER BY a.source, a.artist_id",
+            params,
+        ).fetchall()
+        canonical_map = {
+            (row["source"], int(row["artist_id"])): f"{row['source']}:{row['artist_id']}"
+            for row in artist_rows
+        }
+        link_params = []
+        link_where = "1=1"
+        if source is not None:
+            link_where = "source=?"
+            link_params.append(source)
+        for row in conn.execute(
+            "SELECT source, artist_id, external_id FROM artist_links "
+            f"WHERE {link_where} AND link_type='pixiv_user' "
+            "ORDER BY source, artist_id, external_id",
+            link_params,
+        ).fetchall():
+            key = (row["source"], int(row["artist_id"]))
+            canonical_map[key] = f"pixiv:{row['external_id']}"
+        return canonical_map
+
+    def _canonical_artist_members(self, canonical_key, source=None):
+        return [
+            key for key, value in self._canonical_artist_map(source=source).items()
+            if value == canonical_key
+        ]
+
+    def get_unified_artists(self, source=None):
+        conn = self._conn()
+        params = []
+        where = "1=1"
+        if source is not None:
+            source = self._norm_source(source)
+            where = "a.source=?"
+            params.append(source)
+        rows = conn.execute(
+            "SELECT a.source, a.artist_id, a.name, COUNT(i.illust_id) AS count "
+            "FROM artists a LEFT JOIN illusts i "
+            "ON i.source=a.source AND i.artist_id=a.artist_id "
+            f"WHERE {where} GROUP BY a.source, a.artist_id, a.name "
+            "HAVING COUNT(i.illust_id) > 0 "
+            "ORDER BY a.source, a.artist_id",
+            params,
+        ).fetchall()
+        canonical_map = self._canonical_artist_map(source=source)
+        grouped = {}
+        for row in rows:
+            key = (row["source"], int(row["artist_id"]))
+            canonical_key = canonical_map.get(key, f"{row['source']}:{row['artist_id']}")
+            group = grouped.setdefault(
+                canonical_key,
+                {"canonical_key": canonical_key, "name": "", "count": 0,
+                 "sources": [], "source_counts": {}},
+            )
+            group["count"] += int(row["count"] or 0)
+            if row["source"] not in group["sources"]:
+                group["sources"].append(row["source"])
+            group["source_counts"][row["source"]] = (
+                group["source_counts"].get(row["source"], 0) + int(row["count"] or 0)
+            )
+            if row["name"] and (
+                not group["name"] or (row["source"] == "pixiv" and
+                                      group.get("_name_source") != "pixiv")
+            ):
+                group["name"] = row["name"]
+                group["_name_source"] = row["source"]
+        for group in grouped.values():
+            group.pop("_name_source", None)
+            group["sources"].sort()
+            group["sources"] = ",".join(group["sources"])
+        return sorted(grouped.values(), key=lambda item: (-item["count"], item["name"].lower()))
+
+    def upsert_image_hash(self, source, illust_id, page_index, data: dict):
+        source = self._norm_source(source)
+        now = datetime.now().isoformat(timespec="seconds")
+        conn = self._conn()
+        conn.execute(
+            """
+            INSERT INTO image_hashes
+                (source, illust_id, page_index, sha256, phash, dhash,
+                 width, height, aspect, computed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source, illust_id, page_index) DO UPDATE SET
+                sha256=excluded.sha256, phash=excluded.phash, dhash=excluded.dhash,
+                width=excluded.width, height=excluded.height, aspect=excluded.aspect,
+                computed_at=excluded.computed_at
+            """,
+            (source, int(illust_id), int(page_index), str(data.get("sha256") or ""),
+             str(data.get("phash") or ""), str(data.get("dhash") or ""),
+             int(data.get("width", 0) or 0), int(data.get("height", 0) or 0),
+             float(data.get("aspect", 0) or 0), now),
+        )
+        conn.commit()
+
+    def get_image_hashes(self, source=None, missing_only=False):
+        conn = self._conn()
+        params = []
+        source_clause = ""
+        if source is not None:
+            source_clause = " AND i.source=?"
+            params.append(self._norm_source(source))
+        if missing_only:
+            rows = conn.execute(
+                "SELECT i.source, i.illust_id, i.page_index, i.file_path "
+                "FROM images i LEFT JOIN image_hashes h "
+                "ON h.source=i.source AND h.illust_id=i.illust_id "
+                "AND h.page_index=i.page_index "
+                "WHERE h.source IS NULL" + source_clause +
+                " ORDER BY i.source, i.illust_id, i.page_index",
+                params,
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT h.* FROM image_hashes h WHERE 1=1" +
+                (" AND h.source=?" if source is not None else "") +
+                " ORDER BY h.source, h.illust_id, h.page_index",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_images_missing_hashes(self):
+        """Return local image rows that do not have a computed hash yet."""
+        rows = self._conn().execute(
+            """
+            SELECT i.source, i.illust_id, i.page_index, i.file_path
+            FROM images i
+            LEFT JOIN image_hashes h
+              ON h.source=i.source
+             AND h.illust_id=i.illust_id
+             AND h.page_index=i.page_index
+            WHERE h.sha256 IS NULL
+            ORDER BY i.source, i.illust_id, i.page_index
+            """
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_image_hash(self, source, illust_id, page_index):
+        source = self._norm_source(source)
+        row = self._conn().execute(
+            "SELECT * FROM image_hashes WHERE source=? AND illust_id=? AND page_index=?",
+            (source, int(illust_id), int(page_index)),
+        ).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def _image_ref_key(ref):
+        return (str(ref.get("source") or DEFAULT_SOURCE),
+                int(ref["illust_id"]), int(ref["page_index"]))
+
+    def add_duplicate_pair(self, ref_a, ref_b, distance, aspect_delta, reason,
+                           origin, fresh=None, status="pending"):
+        a = self._image_ref_key(ref_a)
+        b = self._image_ref_key(ref_b)
+        if b < a:
+            a, b = b, a
+        fresh_key = self._image_ref_key(fresh) if fresh else None
+        now = datetime.now().isoformat(timespec="seconds")
+        conn = self._conn()
+        conn.execute(
+            """
+            INSERT INTO duplicate_pairs
+                (source_a, illust_a, page_a, source_b, illust_b, page_b,
+                 distance, aspect_delta, reason, origin, fresh_source, fresh_illust,
+                 fresh_page, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_a, illust_a, page_a, source_b, illust_b, page_b)
+            DO UPDATE SET distance=excluded.distance,
+                aspect_delta=excluded.aspect_delta, reason=excluded.reason,
+                origin=excluded.origin, fresh_source=excluded.fresh_source,
+                fresh_illust=excluded.fresh_illust, fresh_page=excluded.fresh_page,
+                status=CASE WHEN duplicate_pairs.status IN ('ignored', 'resolved')
+                            THEN duplicate_pairs.status
+                            ELSE excluded.status END,
+                created_at=excluded.created_at
+            """,
+            (*a, *b, int(distance), float(aspect_delta), reason, origin,
+             *(fresh_key if fresh_key else (None, None, None)), status, now),
+        )
+        row = conn.execute(
+            "SELECT id FROM duplicate_pairs WHERE source_a=? AND illust_a=? "
+            "AND page_a=? AND source_b=? AND illust_b=? AND page_b=?",
+            (*a, *b),
+        ).fetchone()
+        conn.commit()
+        return int(row["id"])
+
+    def get_pending_duplicate_groups(self):
+        conn = self._conn()
+        pair_rows = conn.execute(
+            "SELECT * FROM duplicate_pairs WHERE status='pending' "
+            "ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+        if not pair_rows:
+            return []
+
+        parent = {}
+
+        def find(value):
+            parent.setdefault(value, value)
+            while parent[value] != value:
+                parent[value] = parent[parent[value]]
+                value = parent[value]
+            return value
+
+        def union(left, right):
+            left, right = find(left), find(right)
+            if left != right:
+                parent[right] = left
+
+        def endpoint(row, suffix):
+            return (row[f"source_{suffix}"], int(row[f"illust_{suffix}"]),
+                    int(row[f"page_{suffix}"]))
+
+        for row in pair_rows:
+            union(endpoint(row, "a"), endpoint(row, "b"))
+
+        groups = {}
+        for row in pair_rows:
+            root = find(endpoint(row, "a"))
+            group = groups.setdefault(root, {"pairs": [], "endpoints": set()})
+            group["pairs"].append(row)
+            group["endpoints"].update((endpoint(row, "a"), endpoint(row, "b")))
+
+        result = []
+        for group in groups.values():
+            pairs = group["pairs"]
+            fresh_refs = {
+                (row["fresh_source"], int(row["fresh_illust"]), int(row["fresh_page"]))
+                for row in pairs
+                if row["origin"] == "download" and row["fresh_source"] is not None
+            }
+            fresh_ref = sorted(fresh_refs)[0] if fresh_refs else None
+            origin = "download" if any(row["origin"] == "download" for row in pairs) else "scan"
+            latest = max(row["created_at"] for row in pairs)
+            items = []
+            for ref in sorted(group["endpoints"]):
+                row = conn.execute(
+                    "SELECT i.source, i.illust_id, im.page_index, im.file_path, "
+                    "i.title, COALESCE(a.name, '') AS artist_name, im.width, im.height "
+                    "FROM images im JOIN illusts i "
+                    "ON i.source=im.source AND i.illust_id=im.illust_id "
+                    "LEFT JOIN artists a ON a.source=i.source AND a.artist_id=i.artist_id "
+                    "WHERE im.source=? AND im.illust_id=? AND im.page_index=?",
+                    ref,
+                ).fetchone()
+                if row:
+                    item = dict(row)
+                    item["is_fresh"] = ref in fresh_refs
+                    items.append(item)
+            if not items:
+                # Ghost group: both endpoints' image rows are gone (for
+                # example after an external deletion).  Nothing is left to
+                # review, so do not surface an empty card.
+                continue
+            result.append({
+                "pair_ids": [int(row["id"]) for row in pairs],
+                "distance": min(int(row["distance"]) for row in pairs),
+                "origin": origin,
+                "fresh_ref": (
+                    {"source": fresh_ref[0], "illust_id": fresh_ref[1],
+                     "page_index": fresh_ref[2]}
+                    if fresh_ref else None
+                ),
+                "items": items,
+                "_latest": latest,
+            })
+        result.sort(key=lambda group: (
+            0 if group["origin"] == "download" else 1,
+            -datetime.fromisoformat(group["_latest"]).timestamp(),
+            group["distance"],
+        ))
+        for group in result:
+            group.pop("_latest", None)
+        return result
+
+    def set_duplicate_pair_status(self, pair_id, status):
+        conn = self._conn()
+        conn.execute("UPDATE duplicate_pairs SET status=? WHERE id=?",
+                     (status, int(pair_id)))
+        conn.commit()
+
+    def ignore_duplicate_pair(self, pair_id):
+        self.set_duplicate_pair_status(pair_id, "ignored")
+
+    def record_suppression(self, source, illust_id, page_index, reason,
+                           kept_ref=None, sha256="", phash="", links=None):
+        source = self._norm_source(source)
+        kept = self._image_ref_key(kept_ref) if kept_ref else (None, None, None)
+        now = datetime.now().isoformat(timespec="seconds")
+        conn = self._conn()
+        normalized_links = []
+        for link in links or []:
+            link_type = str(link.get("link_type") or link.get("external_type") or "").strip()
+            external_id = str(link.get("external_id") or "").strip()
+            if link_type and external_id and (link_type, external_id) not in normalized_links:
+                normalized_links.append((link_type, external_id))
+        if not normalized_links:
+            normalized_links = [(None, None)]
+        for external_type, external_id in normalized_links:
+            conn.execute(
+                """
+                INSERT INTO duplicate_suppressions
+                    (source, illust_id, page_index, reason, kept_source,
+                     kept_illust_id, kept_page_index, sha256, phash,
+                     external_type, external_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (source, int(illust_id), int(page_index), reason, *kept,
+                 str(sha256 or ""), str(phash or ""), external_type, external_id, now),
+            )
+        conn.commit()
+
+    def find_suppression(self, source, illust_id, page_index, links=None, sha256=""):
+        conn = self._conn()
+        source = self._norm_source(source)
+        illust_id = int(illust_id)
+        page_index = int(page_index)
+        # A suppression row stores both the removed work and the work the
+        # user chose to keep.  Never let that row suppress the kept work
+        # itself, whether it is looked up by reference, shared link or hash.
+        # ``IS`` is used so NULL kept columns never compare equal.
+        kept_params = (source, illust_id, page_index)
+        exclude_kept = (
+            " AND NOT (kept_source IS ? AND kept_illust_id IS ? "
+            "AND kept_page_index IS ?)"
+        )
+        row = conn.execute(
+            "SELECT * FROM duplicate_suppressions "
+            "WHERE source=? AND illust_id=? AND page_index=? "
+            + exclude_kept +
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (source, illust_id, page_index, *kept_params),
+        ).fetchone()
+        if row:
+            return dict(row)
+        for link in links or []:
+            link_type = link.get("link_type") or link.get("external_type")
+            external_id = link.get("external_id")
+            if not link_type or not external_id:
+                continue
+            row = conn.execute(
+                "SELECT * FROM duplicate_suppressions "
+                "WHERE external_type=? AND external_id=? AND page_index=? "
+                + exclude_kept +
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (str(link_type), str(external_id), page_index, *kept_params),
+            ).fetchone()
+            if row:
+                return dict(row)
+        if sha256:
+            row = conn.execute(
+                "SELECT * FROM duplicate_suppressions WHERE sha256=?"
+                + exclude_kept +
+                " "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (str(sha256), *kept_params),
+            ).fetchone()
+            if row:
+                return dict(row)
+        return None
+
+    def delete_image_row(self, source, illust_id, page_index):
         source = self._norm_source(source)
         conn = self._conn()
-        def one(sql, extra=()):
-            return conn.execute(sql, (source, *extra)).fetchone()[0]
-        return {
-            "illusts": one("SELECT COUNT(*) FROM illusts WHERE source=?"),
-            "images": one("SELECT COUNT(*) FROM images WHERE source=?"),
-            "tags": one("SELECT COUNT(DISTINCT tag_id) FROM illust_tags WHERE source=?"),
-            "artists": one("SELECT COUNT(DISTINCT artist_id) FROM illusts WHERE source=?"),
-            "landscape": one("SELECT COUNT(*) FROM illusts WHERE source=? AND orientation='landscape'"),
-            "portrait": one("SELECT COUNT(*) FROM illusts WHERE source=? AND orientation='portrait'"),
-            "square": one("SELECT COUNT(*) FROM illusts WHERE source=? AND orientation='square'"),
-        }
+        conn.execute(
+            "DELETE FROM image_hashes WHERE source=? AND illust_id=? AND page_index=?",
+            (source, int(illust_id), int(page_index)),
+        )
+        conn.execute(
+            "DELETE FROM images WHERE source=? AND illust_id=? AND page_index=?",
+            (source, int(illust_id), int(page_index)),
+        )
+        conn.commit()
+
+    def delete_work_if_empty(self, source, illust_id):
+        source = self._norm_source(source)
+        conn = self._conn()
+        row = conn.execute(
+            "SELECT 1 FROM images WHERE source=? AND illust_id=? LIMIT 1",
+            (source, int(illust_id)),
+        ).fetchone()
+        if row:
+            return False
+        cur = conn.execute(
+            "DELETE FROM illusts WHERE source=? AND illust_id=?",
+            (source, int(illust_id)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
     def delete_illust(self, illust_id, delete_files=False, source=DEFAULT_SOURCE):
         source = self._norm_source(source)
@@ -552,10 +1269,13 @@ class Database:
 
     def set_artist_followed(self, artist_id, is_followed, source=DEFAULT_SOURCE):
         source = self._norm_source(source)
+        now = datetime.now().isoformat(timespec="seconds")
         conn = self._conn()
         conn.execute(
-            "UPDATE artists SET is_followed=? WHERE source=? AND artist_id=?",
-            (1 if is_followed else 0, source, int(artist_id)),
+            "INSERT INTO artists (source, artist_id, name, account, is_followed, updated_at) "
+            "VALUES (?, ?, '', '', ?, ?) "
+            "ON CONFLICT(source, artist_id) DO UPDATE SET is_followed=excluded.is_followed",
+            (source, int(artist_id), 1 if is_followed else 0, now),
         )
         conn.commit()
 

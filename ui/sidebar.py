@@ -75,7 +75,8 @@ class NavigationSidebar(LiquidGlassPanel):
         self.group.setExclusive(True)
         self.nav_buttons = []
         for index, (label, icon) in enumerate((
-            ("本地资料库", "library"), ("在线探索", "explore"), ("自动下载", "download"),
+            ("本地资料库", "library"), ("在线探索", "explore"),
+            ("本地查重", "duplicate"), ("自动下载", "download"),
         )):
             button = QPushButton(label)
             button.setObjectName("navBtn")

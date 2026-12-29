@@ -28,3 +28,7 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+
+# Superpowers isolated worktrees and scratch
+.worktrees/
+.superpowers/
