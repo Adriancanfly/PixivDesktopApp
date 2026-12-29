@@ -1,3 +1,4 @@
+import time
 from typing import Optional
 
 from PySide6.QtCore import Signal
@@ -25,7 +26,11 @@ from workers import (
 
 class DownloadManagerWidget(QWidget):
     library_updated = Signal()
+    library_dirty = Signal(int)
     progress_changed = Signal(int, int, str)
+
+    MAX_LOG_LINES = 1000
+    PROGRESS_THROTTLE_SEC = 0.2
 
     def __init__(self, registry, db, config, parent=None):
         super().__init__(parent)
@@ -35,6 +40,8 @@ class DownloadManagerWidget(QWidget):
         self.source_id = "pixiv"
         self._worker = None
         self._loading_options = False
+        self._last_progress_emit = 0.0
+        self._run_had_changes = False
         self._build_ui()
         self.priv_cb.toggled.connect(self._on_option_widget_changed)
         self.r18_cb.toggled.connect(self._on_option_widget_changed)
@@ -156,6 +163,7 @@ class DownloadManagerWidget(QWidget):
         self.log_view.setObjectName("logConsole")
         self.log_view.setReadOnly(True)
         self.log_view.setPlaceholderText("同步日志将显示在这里…")
+        self.log_view.setMaximumBlockCount(self.MAX_LOG_LINES)
         log_layout.addWidget(self.log_view, 1)
         root.addWidget(log_panel, 1)
 
@@ -206,6 +214,7 @@ class DownloadManagerWidget(QWidget):
             info(self, "需要登录", f"请先点击左下角登录 {provider.display_name} 账号。")
             return
 
+        self._reset_run_state()
         self._persist_options()
         self._save_pending_task(
             "following",
@@ -227,7 +236,7 @@ class DownloadManagerWidget(QWidget):
         )
         self._worker.log_msg.connect(self._append_log)
         self._worker.progress.connect(self._on_progress)
-        self._worker.illust_saved.connect(lambda _id: self.library_updated.emit())
+        self._worker.illust_saved.connect(self._on_illust_saved)
         self._worker.finished_summary.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
@@ -241,6 +250,7 @@ class DownloadManagerWidget(QWidget):
             info(self, "需要登录", f"请先点击左下角登录 {provider.display_name} 账号。")
             return
 
+        self._reset_run_state()
         self._persist_options()
         self._save_pending_task(
             "bookmarks",
@@ -261,7 +271,7 @@ class DownloadManagerWidget(QWidget):
         )
         self._worker.log_msg.connect(self._append_log)
         self._worker.progress.connect(self._on_progress)
-        self._worker.illust_saved.connect(lambda _id: self.library_updated.emit())
+        self._worker.illust_saved.connect(self._on_illust_saved)
         self._worker.finished_summary.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
@@ -297,6 +307,7 @@ class DownloadManagerWidget(QWidget):
         ):
             return
 
+        self._reset_run_state()
         self._set_running_ui(True)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("正在扫描并修复占位图…")
@@ -309,7 +320,7 @@ class DownloadManagerWidget(QWidget):
         )
         self._worker.log_msg.connect(self._append_log)
         self._worker.progress.connect(self._on_progress)
-        self._worker.illust_saved.connect(lambda _id: self.library_updated.emit())
+        self._worker.illust_saved.connect(self._on_illust_saved)
         self._worker.finished_summary.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
@@ -323,7 +334,20 @@ class DownloadManagerWidget(QWidget):
     def _append_log(self, msg: str):
         self.log_view.appendPlainText(msg)
 
+    def _reset_run_state(self):
+        self._run_had_changes = False
+        self._last_progress_emit = 0.0
+
+    def _on_illust_saved(self, illust_id: int):
+        self._run_had_changes = True
+        self.library_dirty.emit(int(illust_id))
+
     def _on_progress(self, cur: int, total: int, label: str):
+        now = time.monotonic()
+        is_final = total <= 0 or cur >= total
+        if not is_final and now - self._last_progress_emit < self.PROGRESS_THROTTLE_SEC:
+            return
+        self._last_progress_emit = now
         if total > 0:
             pct = int(cur * 100 / total)
             self.progress_bar.setValue(pct)
@@ -334,7 +358,7 @@ class DownloadManagerWidget(QWidget):
         if summary.get("mode") != "repair":
             self._clear_pending_task()
         self._set_running_ui(False)
-        self.library_updated.emit()
+        self._last_progress_emit = 0.0
         status_text = "已停止" if summary.get("stopped") else "同步完成"
         self.progress_bar.setFormat(status_text)
         if summary.get("mode") == "repair":
@@ -354,11 +378,17 @@ class DownloadManagerWidget(QWidget):
                 f"新下载 {summary['downloaded']} 张 | 跳过 {summary['skipped']} 张 | 失败 {summary['errors']} 次"
             )
         self.progress_changed.emit(0, 0, status_text)
+        self.library_updated.emit()
+        self._run_had_changes = False
 
     def _on_failed(self, err: str):
         self._set_running_ui(False)
+        self._last_progress_emit = 0.0
         self.progress_bar.setFormat("任务出错")
         self._append_log(f"错误：{err}")
+        if self._run_had_changes:
+            self.library_updated.emit()
+        self._run_had_changes = False
         error(self, "同步失败", err)
 
     def is_running(self) -> bool:

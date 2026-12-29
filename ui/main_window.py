@@ -50,6 +50,8 @@ class MainWindow(FramelessMainWindow):
         self._update_check_worker = None
         self._latest_update_info = None
         self._resuming_pending = False
+        self._local_dirty = False
+        self._duplicate_dirty = False
         self.setWindowTitle(f"画廊 · v{APP_VERSION}")
         self.setMinimumSize(760, 500)
         self.resize(1360, 860)
@@ -145,10 +147,7 @@ class MainWindow(FramelessMainWindow):
         self.sidebar.rollback_requested.connect(self._open_rollback_dialog)
         self.local_page.progress_changed.connect(self._update_status_progress)
         self.local_page.open_artist_online.connect(self._open_artist_online)
-        self.online_page.illust_downloaded.connect(lambda _id: self.local_page.refresh_all())
-        self.online_page.illust_downloaded.connect(
-            lambda _id: self.duplicate_page.refresh_groups()
-        )
+        self.online_page.illust_downloaded.connect(self._mark_library_dirty)
         self.online_page.status_changed.connect(lambda msg: self.statusBar().showMessage(msg, 5000))
         self.online_page.progress_changed.connect(self._update_status_progress)
         self.online_page.bookmarked_illust.connect(self._on_online_bookmarked)
@@ -156,14 +155,14 @@ class MainWindow(FramelessMainWindow):
             self.source_id == self.download_page.source_id
             and self.download_page.enqueue_priority_download(item)
         )
-        self.download_page.library_updated.connect(self.local_page.refresh_all)
-        self.download_page.library_updated.connect(self.duplicate_page.refresh_groups)
+        self.download_page.library_dirty.connect(self._mark_library_dirty)
+        self.download_page.library_updated.connect(self._on_library_updated)
         self.download_page.progress_changed.connect(self._update_status_progress)
         self.duplicate_page.status_changed.connect(
             lambda msg: self.statusBar().showMessage(msg, 6000)
         )
         self.duplicate_page.progress_changed.connect(self._update_status_progress)
-        self.duplicate_page.library_changed.connect(self.local_page.refresh_all)
+        self.duplicate_page.library_changed.connect(self._mark_local_dirty)
 
         status = QStatusBar()
         status.setMouseTracking(True)
@@ -179,6 +178,26 @@ class MainWindow(FramelessMainWindow):
         self.download_page.set_source(self.source_id)
         self._switch_page(0)
         self._refresh_update_btn_label()
+
+    def _mark_library_dirty(self, *_args):
+        self._local_dirty = True
+        self._duplicate_dirty = True
+
+    def _mark_local_dirty(self, *_args):
+        self._local_dirty = True
+
+    def _on_library_updated(self, *_args):
+        self._mark_library_dirty()
+        self._refresh_visible_library_page()
+
+    def _refresh_visible_library_page(self):
+        index = self.stack.currentIndex()
+        if index == 0 and self._local_dirty:
+            self._local_dirty = False
+            self.local_page.refresh_all()
+        elif index == 2 and self._duplicate_dirty:
+            self._duplicate_dirty = False
+            self.duplicate_page.refresh_groups()
 
     def _switch_page(self, index):
         self.sidebar.select_page(index)
@@ -202,6 +221,7 @@ class MainWindow(FramelessMainWindow):
         self.header_chip.setText(chip)
         if index == 1:
             self.online_page.ensure_auto_loaded()
+        self._refresh_visible_library_page()
 
     def _switch_source(self, source_id):
         if not self.registry.get(source_id) or source_id == self.source_id:
@@ -381,6 +401,7 @@ class MainWindow(FramelessMainWindow):
             self.registry.set_proxy_all(self.config.get("proxy", ""))
             self.download_page.reload_options_from_config()
             self.local_page.refresh_all()
+            self._local_dirty = False
             if self.online_page.current_mode != "following_artists" and self.online_page.items:
                 self.online_page._rerender_filtered_items()
 
