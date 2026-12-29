@@ -1,5 +1,6 @@
 import json
 import re
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -7,6 +8,7 @@ from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 from PIL import Image
 
 import config as _cfg
@@ -49,15 +51,21 @@ class BooruProviderBase(BaseSourceProvider):
     supports_artist_page = True
     supports_tag_update = False
 
+    REQUEST_RETRIES = 3
+    TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+    TRANSIENT_EXCEPTIONS = (
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+        requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.ContentDecodingError,
+    )
+
     def __init__(self, proxy: str = "", config=None):
         self._config = config
-        self._session = requests.Session()
-        self._session.headers.update({
-            "User-Agent": USER_AGENT,
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        })
+        self._session_lock = threading.RLock()
+        self._local = threading.local()
         self._proxy = proxy or ""
-        self._apply_proxy()
+        self._session = self._new_http_session()
         self._account = SourceAccountConfig(config, self.source_id) if config is not None else None
         self._user_name = ""
         self._logged_in = False
@@ -65,9 +73,28 @@ class BooruProviderBase(BaseSourceProvider):
         self._load_account()
 
     # ------------------------------------------------------------ proxy / account
-    def _apply_proxy(self):
+    def _new_http_session(self) -> requests.Session:
+        session = requests.Session()
+        session.headers.update({
+            "User-Agent": USER_AGENT,
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        })
+        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=0)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        self._apply_proxy_to(session)
+        return session
+
+    def _apply_proxy_to(self, session: requests.Session):
         proxy = (self._proxy or "").strip()
-        self._session.proxies = {"http": proxy, "https": proxy} if proxy else {}
+        session.proxies = {"http": proxy, "https": proxy} if proxy else {}
+
+    def _apply_proxy(self):
+        with self._session_lock:
+            self._apply_proxy_to(self._session)
+        media_session = getattr(self._local, "media_session", None)
+        if media_session is not None:
+            self._apply_proxy_to(media_session)
 
     def set_proxy(self, proxy: str) -> None:
         self._proxy = proxy or ""
@@ -87,9 +114,13 @@ class BooruProviderBase(BaseSourceProvider):
     def _apply_cookies(self, cookies):
         for c in cookies or []:
             try:
+                extra = {}
+                if c.get("expires") is not None:
+                    extra["expires"] = c.get("expires")
                 self._session.cookies.set(
                     c.get("name", ""), c.get("value", ""),
                     domain=c.get("domain") or None, path=c.get("path") or "/",
+                    **extra,
                 )
             except Exception:
                 continue
@@ -135,11 +166,91 @@ class BooruProviderBase(BaseSourceProvider):
         """Hook to detect an unexpected verification page; default passthrough."""
         return resp
 
-    def _get(self, url: str, params=None, timeout: int = 30):
-        self._ensure_access()
-        resp = self._session.get(url, params=params, timeout=timeout)
-        recovered = self._maybe_recover_response(resp, url, params)
-        return recovered
+    def _invalidate_access(self):
+        """Hook for sites whose access cookie / challenge state must be reset."""
+        return None
+
+    @staticmethod
+    def _retry_after_seconds(resp, attempt: int) -> float:
+        raw = (resp.headers.get("Retry-After") or "").strip() if resp is not None else ""
+        if raw.isdigit():
+            return min(10.0, float(raw))
+        return min(4.0, 0.7 * (attempt + 1))
+
+    def _network_error_message(self, exc: Exception, retries: int) -> str:
+        name = self.display_name or self.source_id or "站点"
+        if isinstance(exc, requests.exceptions.ProxyError):
+            reason = "代理连接失败"
+        elif isinstance(exc, requests.exceptions.Timeout):
+            reason = "请求超时"
+        elif isinstance(exc, requests.exceptions.SSLError):
+            reason = "TLS/SSL 握手失败"
+        elif isinstance(exc, requests.exceptions.ConnectionError):
+            reason = "网络连接中断或被远端重置"
+        else:
+            reason = "网络请求失败"
+        return f"{name} {reason}，已自动重试 {max(1, int(retries))} 次仍失败，请检查网络或代理后重试。"
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params=None,
+        data=None,
+        json=None,
+        headers=None,
+        timeout: int = 30,
+        retries: Optional[int] = None,
+    ):
+        method = (method or "GET").upper()
+        attempts = max(1, int(retries if retries is not None else self.REQUEST_RETRIES))
+        last_err = None
+        for attempt in range(attempts):
+            try:
+                self._ensure_access()
+                if method == "GET":
+                    get_kwargs = {"params": params, "timeout": timeout}
+                    if headers is not None:
+                        get_kwargs["headers"] = headers
+                    resp = self._session.get(url, **get_kwargs)
+                else:
+                    resp = self._session.request(
+                        method,
+                        url,
+                        params=params,
+                        data=data,
+                        json=json,
+                        headers=headers,
+                        timeout=timeout,
+                    )
+            except self.TRANSIENT_EXCEPTIONS as exc:
+                last_err = exc
+                if attempt + 1 < attempts:
+                    time.sleep(min(4.0, 0.7 * (attempt + 1)))
+                    continue
+                raise ProviderError(self._network_error_message(exc, attempts)) from exc
+
+            if resp.status_code in self.TRANSIENT_STATUSES and attempt + 1 < attempts:
+                wait = self._retry_after_seconds(resp, attempt)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                time.sleep(wait)
+                continue
+            return resp
+        raise ProviderError(self._network_error_message(last_err, attempts))
+
+    def _get(self, url: str, params=None, timeout: int = 30, retries: Optional[int] = None):
+        resp = self._request(
+            "GET",
+            url,
+            params=params,
+            timeout=timeout,
+            retries=retries,
+        )
+        return self._maybe_recover_response(resp, url, params)
 
     def _get_json(self, path: str, params=None, timeout: int = 30):
         url = path if path.startswith("http") else f"{self.base_url.rstrip('/')}/{path.lstrip('/')}"
@@ -155,26 +266,55 @@ class BooruProviderBase(BaseSourceProvider):
         except Exception as e:
             raise ProviderError(f"{self.display_name} 返回了非 JSON 内容：{e}")
 
+    def _get_media_session(self) -> requests.Session:
+        session = getattr(self._local, "media_session", None)
+        if session is None:
+            session = self._new_http_session()
+            self._local.media_session = session
+        return session
+
+    def _reset_media_session(self, session: requests.Session):
+        if getattr(self._local, "media_session", None) is session:
+            self._local.media_session = None
+        try:
+            session.close()
+        except Exception:
+            pass
+
+    def _sync_media_cookies(self, session: requests.Session):
+        session.cookies.clear()
+        session.cookies.update(self._session.cookies)
+        self._apply_proxy_to(session)
+
     def download_image_bytes(self, url: str, timeout: int = 30, retries: int = 4,
                              progress_cb=None) -> bytes:
         last_err = None
-        for attempt in range(max(1, retries)):
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            session = self._get_media_session()
+            resp = None
             try:
                 self._ensure_access()
-                resp = self._session.get(
+                self._sync_media_cookies(session)
+                resp = session.get(
                     url, stream=True, timeout=timeout,
                     headers={"Referer": self.base_url.rstrip("/") + "/"},
                 )
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "text/html" in ctype:
-                    self._maybe_recover_response(resp, url, None)
                     resp.close()
-                    if attempt >= 1:
+                    self._invalidate_access()
+                    self._ensure_access()
+                    if attempt + 1 < attempts:
+                        time.sleep(0.35)
+                        continue
+                    else:
                         raise ProviderError("站点返回了验证页面而非图片")
-                    continue
                 if resp.status_code != 200:
                     code = resp.status_code
                     resp.close()
+                    if code in self.TRANSIENT_STATUSES:
+                        raise requests.HTTPError(f"HTTP {code}", response=resp)
                     raise ProviderError(f"图片下载失败：HTTP {code}")
                 total = int(resp.headers.get("Content-Length") or 0)
                 buf = bytearray()
@@ -190,11 +330,29 @@ class BooruProviderBase(BaseSourceProvider):
                 if not buf:
                     raise ProviderError("图片内容为空")
                 return bytes(buf)
+            except (self.TRANSIENT_EXCEPTIONS + (requests.HTTPError, OSError)) as e:
+                last_err = e
+                self._reset_media_session(session)
+                if attempt + 1 < attempts:
+                    time.sleep(min(4.0, 0.7 * (attempt + 1)))
+                    continue
+                if isinstance(e, self.TRANSIENT_EXCEPTIONS):
+                    raise ProviderError(self._network_error_message(e, attempts)) from e
+                raise ProviderError(f"图片下载失败：{last_err}") from e
+            except ProviderError:
+                raise
             except Exception as e:
                 last_err = e
-                if attempt + 1 < retries:
-                    time.sleep(0.8 * (attempt + 1))
-        raise ProviderError(f"图片下载失败：{last_err}")
+                try:
+                    if resp is not None:
+                        resp.close()
+                except Exception:
+                    pass
+                if attempt + 1 < attempts:
+                    time.sleep(min(4.0, 0.7 * (attempt + 1)))
+                    continue
+                raise ProviderError(f"图片下载失败：{last_err}") from e
+        raise ProviderError(f"图片下载失败：{last_err or '未知错误'}")
 
     # ------------------------------------------------------------ media caches
     def get_preview_url(self, illust: dict, page_index: int) -> str:
@@ -216,7 +374,7 @@ class BooruProviderBase(BaseSourceProvider):
         ext = Path(urlparse(url).path).suffix or ".jpg"
         cache_path = _cfg.THUMB_CACHE_DIR / f"{self.source_id}_{int(illust_id)}{ext}"
         try:
-            data = self.download_image_bytes(url, timeout=15, retries=2)
+            data = self.download_image_bytes(url, timeout=15, retries=3)
             cache_path.write_bytes(data)
             return cache_path
         except Exception:

@@ -1075,7 +1075,12 @@ class OnlineBrowserWidget(QWidget):
 
         gen = self._feed_gen
         if need_thumbs and provider:
-            tworker = ThumbBatchWorker(provider, need_thumbs, max_workers=6)
+            thumb_workers = max(
+                1, int(getattr(provider, "thumbnail_concurrency", 6) or 6)
+            )
+            tworker = ThumbBatchWorker(
+                provider, need_thumbs, max_workers=thumb_workers
+            )
             self._thumb_worker = tworker
             self._track_worker(tworker)
             tworker.thumb_ready.connect(lambda iid, path, g=gen: self._on_thumb_ready(g, iid, path))
@@ -1577,11 +1582,11 @@ class OnlineBrowserWidget(QWidget):
 
     def _toggle_card_bookmark(self, illust: dict):
         provider = self.active_provider
-        if (
-            not provider
-            or not provider.is_logged_in
-            or not getattr(provider, "supports_bookmarks", False)
-        ):
+        if not provider or not getattr(provider, "supports_bookmarks", False):
+            return
+        if not provider.is_logged_in:
+            site_name = getattr(provider, "display_name", "当前站点") or "当前站点"
+            info(self, "需要登录", f"请先登录 {site_name} 账号后再收藏。")
             return
         target = not bool(illust.get("is_bookmarked", False))
         w = BookmarkToggleWorker(provider, self.db, illust["illust_id"], target)

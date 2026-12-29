@@ -746,9 +746,26 @@ class ThumbBatchWorker(QThread):
         if self._stop_flag:
             return None
         iid = item["illust_id"]
-        url = item.get("thumb_url") or item.get("large_url") or ""
-        path = self.client.download_thumbnail_to_cache(iid, url)
-        return (iid, str(path)) if path else None
+        original_urls = item.get("original_urls") or []
+        original = original_urls[0] if original_urls else ""
+        candidates = (
+            item.get("thumb_url"),
+            item.get("large_url"),
+            original,
+        )
+        seen = set()
+        for url in candidates:
+            url = str(url or "").strip()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            try:
+                path = self.client.download_thumbnail_to_cache(iid, url)
+            except Exception:
+                path = None
+            if path:
+                return (iid, str(path))
+        return None
 
     def run(self):
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:

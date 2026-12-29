@@ -119,9 +119,10 @@ class ATFBooruProvider(BooruProviderBase):
     base_url = "https://booru.allthefallen.moe"
     PAGE_LIMIT = 60
     COOKIE_NAME = "atf-anti-bot"
+    thumbnail_concurrency = 3
 
     supports_anonymous_browse = True
-    supports_bookmarks = False
+    supports_bookmarks = True
     supports_follow = True
     supports_following_list = True
     supports_artist_page = True
@@ -132,9 +133,10 @@ class ATFBooruProvider(BooruProviderBase):
 
     def __init__(self, proxy: str = "", config=None):
         self._verified = False
-        self._verify_lock = threading.Lock()
+        self._verify_lock = threading.RLock()
         self._user_id = 0
         self._profile_checked = False
+        self._csrf_token_value = ""
         self._followed = []
         self._blacklist = []
         self._blacklist_loaded = False
@@ -171,7 +173,21 @@ class ATFBooruProvider(BooruProviderBase):
 
     # ------------------------------------------------------------ anti-bot PoW
     def _has_antibot_cookie(self) -> bool:
-        return any(c.name == self.COOKIE_NAME for c in self._session.cookies)
+        return any(
+            c.name == self.COOKIE_NAME and not c.is_expired()
+            for c in self._session.cookies
+        )
+
+    def _invalidate_access(self):
+        for cookie in list(self._session.cookies):
+            if cookie.name == self.COOKIE_NAME:
+                try:
+                    self._session.cookies.clear(
+                        cookie.domain, cookie.path, cookie.name
+                    )
+                except Exception:
+                    pass
+        self._verified = False
 
     def _ensure_access(self):
         if self._has_antibot_cookie():
@@ -245,11 +261,12 @@ class ATFBooruProvider(BooruProviderBase):
         if "challenge_id" not in text and "challenge-checkbox" not in text:
             return resp
         try:
-            self._session.cookies.clear(domain=".allthefallen.moe", name=self.COOKIE_NAME)
+            resp.close()
         except Exception:
             pass
-        self._solve_verification()
-        return self._session.get(url, params=params, timeout=30)
+        self._invalidate_access()
+        self._ensure_access()
+        return self._request("GET", url, params=params, timeout=30, retries=2)
 
     # ------------------------------------------------------------ login
     def create_login_dialog(self, account_config, parent=None):
@@ -308,6 +325,7 @@ class ATFBooruProvider(BooruProviderBase):
             for key, value in info.items():
                 self._account.set(key, value, auto_save=False)
             self._account.set("cookies", info["cookies"], auto_save=True)
+        self._csrf_token_value = ""
         try:
             self.fetch_site_blacklist()
         except Exception:
@@ -348,10 +366,83 @@ class ATFBooruProvider(BooruProviderBase):
             return True
         if 'name="session[password]"' in text and "data-current-user-id" not in text:
             self._logged_in = False
+            self._csrf_token_value = ""
+            self._profile_checked = False
             if self._account is not None:
                 self._account.set("logged_in", False, auto_save=True)
             return False
         return self.is_logged_in
+
+    # ------------------------------------------------------------ favorites
+    def _get_csrf_token(self, force: bool = False) -> str:
+        if self._csrf_token_value and not force:
+            return self._csrf_token_value
+        resp = self._get(self.base_url.rstrip("/") + "/", timeout=30)
+        if resp.status_code != 200:
+            raise ProviderError(f"获取 CSRF Token 失败：HTTP {resp.status_code}")
+        match = re.search(
+            r'<meta\s+name="csrf-token"\s+content="([^"]+)"',
+            resp.text or "",
+            re.I,
+        )
+        if not match:
+            raise ProviderError("无法解析 ATFBooru CSRF Token，请重新登录后再试")
+        self._csrf_token_value = html_lib.unescape(match.group(1))
+        return self._csrf_token_value
+
+    def _favorite_action(self, method: str, url: str, data=None, referer: str = ""):
+        if not self._ensure_user_profile() or not self.is_logged_in:
+            raise ProviderError("请先登录 ATFBooru 账号后再收藏")
+        base = self.base_url.rstrip("/")
+        headers = {
+            "Accept": "text/javascript, application/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": base,
+            "Referer": referer or (base + "/"),
+        }
+        for token_attempt in range(2):
+            token = self._get_csrf_token(force=bool(token_attempt))
+            request_headers = dict(headers)
+            request_headers["X-CSRF-Token"] = token
+            resp = self._request(
+                method,
+                url,
+                data=data,
+                headers=request_headers,
+                timeout=30,
+                retries=3,
+            )
+            if resp.status_code in (401, 403) and token_attempt == 0:
+                self._csrf_token_value = ""
+                self._profile_checked = False
+                if not self._ensure_user_profile() or not self.is_logged_in:
+                    break
+                continue
+            if resp.status_code in (200, 201, 204):
+                return
+            if resp.status_code == 422:
+                raise ProviderError("收藏状态未发生变化，请刷新页面后重试")
+            raise ProviderError(f"收藏操作失败：HTTP {resp.status_code}")
+        raise ProviderError("收藏失败：ATFBooru 登录状态已失效，请重新登录后再试")
+
+    def add_bookmark(self, illust_id: int, restrict: str = "public") -> None:
+        post_id = int(illust_id)
+        base = self.base_url.rstrip("/")
+        self._favorite_action(
+            "POST",
+            base + "/favorites.js",
+            data={"post_id": post_id},
+            referer=f"{base}/posts/{post_id}",
+        )
+
+    def remove_bookmark(self, illust_id: int) -> None:
+        post_id = int(illust_id)
+        base = self.base_url.rstrip("/")
+        self._favorite_action(
+            "DELETE",
+            f"{base}/favorites/{post_id}.js",
+            referer=f"{base}/posts/{post_id}",
+        )
 
     # ------------------------------------------------------------ site blacklist
     @staticmethod
@@ -547,6 +638,8 @@ class ATFBooruProvider(BooruProviderBase):
     def _post_to_work(self, post: dict):
         if not isinstance(post, dict):
             return None
+        if post.get("is_deleted") or post.get("is_banned"):
+            return None
         ext = (post.get("file_ext") or "").lower()
         if ext in ("mp4", "webm", "zip", "swf"):
             return None
@@ -581,9 +674,41 @@ class ATFBooruProvider(BooruProviderBase):
             or (post.get("tag_string_copyright") or "").split()[:2]
         )
         title = " / ".join(b.replace("_", " ") for b in title_bits)
-        file_url = post.get("file_url") or ""
-        large_url = post.get("large_file_url") or file_url
-        preview = post.get("preview_file_url") or large_url
+        media_asset = post.get("media_asset") or {}
+        variants = {}
+        for variant in media_asset.get("variants") or []:
+            if not isinstance(variant, dict):
+                continue
+            kind = str(variant.get("type") or "").strip().lower()
+            url = str(variant.get("url") or "").strip()
+            if kind and url:
+                variants[kind] = url
+        file_url = (
+            post.get("file_url")
+            or variants.get("original")
+            or variants.get("sample")
+            or ""
+        )
+        large_url = (
+            post.get("large_file_url")
+            or variants.get("sample")
+            or variants.get("720x720")
+            or variants.get("360x360")
+            or file_url
+            or ""
+        )
+        preview = (
+            post.get("preview_file_url")
+            or variants.get("180x180")
+            or variants.get("360x360")
+            or variants.get("720x720")
+            or large_url
+            or file_url
+            or ""
+        )
+        if not (preview or large_url or file_url):
+            return None
+        file_url = file_url or large_url or preview
         try:
             pixiv_id = int(post.get("pixiv_id") or 0)
         except Exception:
