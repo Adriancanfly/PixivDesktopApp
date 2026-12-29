@@ -161,9 +161,10 @@ class DownloadManagerWidget(QWidget):
 
     def _set_running_ui(self, running: bool):
         supported = self._auto_supported()
+        repair_supported = self._repair_supported()
         self.start_btn.setEnabled(supported and not running)
         self.start_bm_btn.setEnabled(supported and not running)
-        self.repair_btn.setEnabled(supported and not running)
+        self.repair_btn.setEnabled(repair_supported and not running)
         self.stop_btn.setEnabled(running)
 
     def _active_provider(self):
@@ -172,6 +173,12 @@ class DownloadManagerWidget(QWidget):
     def _auto_supported(self) -> bool:
         provider = self._active_provider()
         return bool(provider and getattr(provider, "supports_auto_download", False))
+
+    def _repair_supported(self) -> bool:
+        provider = self._active_provider()
+        return bool(
+            provider and getattr(provider, "supports_placeholder_repair", False)
+        )
 
     def set_source(self, source_id: str):
         self.source_id = source_id or "pixiv"
@@ -389,6 +396,7 @@ class DownloadManagerWidget(QWidget):
             "pending_download_task",
             {
                 "mode": mode,
+                "source_id": self.source_id,
                 "include_private": bool(include_private),
                 "include_r18": bool(include_r18),
                 "max_pages": int(max_pages),
@@ -432,9 +440,11 @@ class DownloadManagerWidget(QWidget):
         mode = task.get("mode", "")
         if mode not in ("bookmarks", "following"):
             return False
-        provider = self.registry.get("pixiv")
+        source_id = task.get("source_id") or "pixiv"
+        provider = self.registry.get(source_id)
         if not provider or not provider.is_logged_in:
             return False
+        self.set_source(source_id)
 
         self.priv_cb.setChecked(bool(task.get("include_private", True)))
         self.r18_cb.setChecked(bool(task.get("include_r18", True)))

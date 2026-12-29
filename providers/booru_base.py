@@ -170,6 +170,31 @@ class BooruProviderBase(BaseSourceProvider):
         """Hook for sites whose access cookie / challenge state must be reset."""
         return None
 
+    def _prepare_auto_media_request(self):
+        """Hook for providers whose automatic-download media path needs gating."""
+        return None
+
+    def _on_auto_media_challenge(self):
+        """Hook invoked when automatic media download receives an HTML page."""
+        return None
+
+    def _auto_media_challenge_error(self):
+        return ProviderError("站点返回了验证页面而非图片")
+
+    def _on_auto_media_auth_failure(self, status: int):
+        """Hook invoked when automatic media download gets HTTP 401/403."""
+        return None
+
+    def _auto_media_auth_error(self, status: int):
+        return ProviderError(f"图片下载失败：HTTP {status}")
+
+    @staticmethod
+    def _looks_like_html_payload(chunk: bytes) -> bool:
+        if not chunk:
+            return False
+        head = chunk[:1024].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+        return head.startswith((b"<!doctype", b"<html", b"<head"))
+
     @staticmethod
     def _retry_after_seconds(resp, attempt: int) -> float:
         raw = (resp.headers.get("Retry-After") or "").strip() if resp is not None else ""
@@ -287,22 +312,33 @@ class BooruProviderBase(BaseSourceProvider):
         self._apply_proxy_to(session)
 
     def download_image_bytes(self, url: str, timeout: int = 30, retries: int = 4,
-                             progress_cb=None) -> bytes:
+                             progress_cb=None, auto_download: bool = False) -> bytes:
         last_err = None
         attempts = max(1, int(retries))
         for attempt in range(attempts):
             session = self._get_media_session()
             resp = None
             try:
-                self._ensure_access()
+                if auto_download:
+                    self._prepare_auto_media_request()
+                else:
+                    self._ensure_access()
                 self._sync_media_cookies(session)
                 resp = session.get(
                     url, stream=True, timeout=timeout,
                     headers={"Referer": self.base_url.rstrip("/") + "/"},
                 )
                 ctype = (resp.headers.get("Content-Type") or "").lower()
+                status = int(resp.status_code)
+                if auto_download and status in (401, 403):
+                    resp.close()
+                    self._on_auto_media_auth_failure(status)
+                    raise self._auto_media_auth_error(status)
                 if "text/html" in ctype:
                     resp.close()
+                    if auto_download:
+                        self._on_auto_media_challenge()
+                        raise self._auto_media_challenge_error()
                     self._invalidate_access()
                     self._ensure_access()
                     if attempt + 1 < attempts:
@@ -310,17 +346,27 @@ class BooruProviderBase(BaseSourceProvider):
                         continue
                     else:
                         raise ProviderError("站点返回了验证页面而非图片")
-                if resp.status_code != 200:
-                    code = resp.status_code
+                if status != 200:
+                    code = status
                     resp.close()
                     if code in self.TRANSIENT_STATUSES:
                         raise requests.HTTPError(f"HTTP {code}", response=resp)
                     raise ProviderError(f"图片下载失败：HTTP {code}")
                 total = int(resp.headers.get("Content-Length") or 0)
                 buf = bytearray()
+                probe = bytearray()
+                probe_done = not auto_download
                 for chunk in resp.iter_content(chunk_size=65536):
                     if chunk:
                         buf.extend(chunk)
+                        if not probe_done:
+                            probe.extend(chunk[: max(0, 1024 - len(probe))])
+                            if self._looks_like_html_payload(bytes(probe)):
+                                resp.close()
+                                self._on_auto_media_challenge()
+                                raise self._auto_media_challenge_error()
+                            if len(probe) >= 1024:
+                                probe_done = True
                         if progress_cb:
                             try:
                                 progress_cb(len(buf), total)
@@ -418,9 +464,19 @@ class BooruProviderBase(BaseSourceProvider):
         return f"{self.base_url.rstrip('/')}/posts?tags={tag}"
 
     # ------------------------------------------------------------ library save
+    def _resolve_artist_links_for_download(self, db, illust, auto_download=False):
+        if auto_download or self._config is None:
+            return []
+        try:
+            return library_service.resolve_artist_links_for_illust(
+                db, self, illust
+            )
+        except Exception:
+            return []
+
     def download_illust_to_library(self, illust, download_dir, db, skip_existing=True,
                                    write_sidecar_json=True, delay=0.2, stop_check=None,
-                                   progress_cb=None):
+                                   progress_cb=None, auto_download=False):
         illust = dict(illust)
         illust["source"] = self.source_id
         iid = int(illust["illust_id"])
@@ -486,13 +542,9 @@ class BooruProviderBase(BaseSourceProvider):
                     library_service.record_exact_link_pair(
                         db, self.source_id, iid, idx, None, links
                     )
-                if self._config is not None:
-                    try:
-                        library_service.resolve_artist_links_for_illust(
-                            db, self, illust
-                        )
-                    except Exception:
-                        pass
+                self._resolve_artist_links_for_download(
+                    db, illust, auto_download=auto_download
+                )
                 skipped += 1
                 continue
 
@@ -500,7 +552,9 @@ class BooruProviderBase(BaseSourceProvider):
                 if progress_cb:
                     progress_cb(iid, _idx + 1, _cnt, done, total)
 
-            data = self.download_image_bytes(url, timeout=60, progress_cb=_img_prog)
+            data = self.download_image_bytes(
+                url, timeout=60, progress_cb=_img_prog, auto_download=auto_download
+            )
             file_path.write_bytes(data)
             try:
                 with Image.open(file_path) as im:
@@ -519,13 +573,9 @@ class BooruProviderBase(BaseSourceProvider):
                 library_service.record_exact_link_pair(
                     db, self.source_id, iid, idx, None, links
                 )
-            if self._config is not None:
-                try:
-                    library_service.resolve_artist_links_for_illust(
-                        db, self, illust
-                    )
-                except Exception:
-                    pass
+            self._resolve_artist_links_for_download(
+                db, illust, auto_download=auto_download
+            )
             if result["deleted"]:
                 skipped += 1
             else:

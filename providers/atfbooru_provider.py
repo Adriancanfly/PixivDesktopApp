@@ -3,6 +3,7 @@ import html as html_lib
 import re
 import threading
 import time
+from collections import deque
 
 from providers.base import FeedMode, ProviderError, UnavailableIllustError
 from providers.booru_base import BooruProviderBase
@@ -101,6 +102,66 @@ def _parse_current_user(html: str):
     return uid, name
 
 
+class AutoApiBudgetExceeded(ProviderError):
+    """Raised when the hourly official-API request budget is exhausted."""
+
+    abort_auto_download = True
+
+
+class AutoApiAccessError(ProviderError):
+    """Raised when automatic downloads need fresh manual verification/login."""
+
+    abort_auto_download = True
+
+
+class AutoApiRateLimiter:
+    """Thread-safe shared limiter for ATFBooru automatic bulk downloads."""
+
+    def __init__(
+        self,
+        min_interval: float = 1.0,
+        hourly_limit: int = 400,
+        clock=None,
+        sleep=None,
+    ):
+        self.min_interval = max(0.0, float(min_interval))
+        self.hourly_limit = max(1, int(hourly_limit))
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self._lock = threading.Lock()
+        self._last_request = None
+        self._api_times = deque()
+
+    def _purge(self, now: float):
+        cutoff = now - 3600.0
+        while self._api_times and self._api_times[0] <= cutoff:
+            self._api_times.popleft()
+
+    def acquire(self, api: bool = True):
+        with self._lock:
+            now = float(self._clock())
+            if api:
+                self._purge(now)
+                if len(self._api_times) >= self.hourly_limit:
+                    raise AutoApiBudgetExceeded(
+                        "ATFBooru 自动下载已达到每小时 "
+                        f"{self.hourly_limit} 次官方 API 请求上限，请稍后再试。"
+                    )
+            if self._last_request is not None:
+                wait = self.min_interval - (now - self._last_request)
+                if wait > 0:
+                    self._sleep(wait)
+                    now = float(self._clock())
+            self._last_request = now
+            if api:
+                self._api_times.append(now)
+
+    def api_requests_last_hour(self) -> int:
+        with self._lock:
+            self._purge(float(self._clock()))
+            return len(self._api_times)
+
+
 class ATFBooruProvider(BooruProviderBase):
     """booru.allthefallen.moe (Danbooru-based ATFBooru).
 
@@ -128,8 +189,17 @@ class ATFBooruProvider(BooruProviderBase):
     supports_artist_page = True
     supports_tag_update = False
     supports_tag_blacklist = True
+    supports_auto_download = True
+    auto_download_uses_api = True
     follow_requires_login = False
     LIST_PAGE_SIZE = 24
+    AUTO_API_PAGE_LIMIT = 100
+    AUTO_API_MIN_INTERVAL = 1.0
+    AUTO_API_HOURLY_LIMIT = 400
+    _shared_auto_api_limiter = AutoApiRateLimiter(
+        min_interval=AUTO_API_MIN_INTERVAL,
+        hourly_limit=AUTO_API_HOURLY_LIMIT,
+    )
 
     def __init__(self, proxy: str = "", config=None):
         self._verified = False
@@ -149,6 +219,9 @@ class ATFBooruProvider(BooruProviderBase):
             return
         try:
             self._user_id = int(self._account.get("user_id", 0) or 0)
+            if self._user_id > 0 and self._user_name and "@" not in self._user_name:
+                self._profile_checked = True
+            self._followed = []
             raw_follows = self._account.get("followed_artists", []) or []
             for a in raw_follows if isinstance(raw_follows, list) else []:
                 try:
@@ -171,6 +244,22 @@ class ATFBooruProvider(BooruProviderBase):
         except Exception:
             pass
 
+    def apply_account_info(self, info: dict) -> None:
+        super().apply_account_info(info)
+        info = info or {}
+        if info.get("user_id") is not None:
+            try:
+                self._user_id = int(info.get("user_id") or 0)
+            except (TypeError, ValueError):
+                self._user_id = 0
+        self._csrf_token_value = ""
+        self._profile_checked = bool(
+            self._logged_in
+            and self._user_id > 0
+            and self._user_name
+            and "@" not in self._user_name
+        )
+
     # ------------------------------------------------------------ anti-bot PoW
     def _has_antibot_cookie(self) -> bool:
         return any(
@@ -188,6 +277,180 @@ class ATFBooruProvider(BooruProviderBase):
                 except Exception:
                     pass
         self._verified = False
+
+    def _get_auto_limiter(self):
+        limiter = getattr(self, "_auto_limiter", None)
+        if limiter is not None:
+            return limiter
+        return type(self)._shared_auto_api_limiter
+
+    def _invalidate_auto_access(self):
+        self._invalidate_access()
+        try:
+            self.persist_cookies()
+        except Exception:
+            pass
+
+    def _prepare_auto_download_request(self):
+        if not self._has_antibot_cookie():
+            raise AutoApiAccessError(
+                "ATFBooru 自动下载需要有效的反爬验证 Cookie。"
+                "请先手动打开 ATFBooru 完成验证，并重新登录账号后再试。"
+            )
+        self._get_auto_limiter().acquire(api=False)
+
+    def _prepare_auto_media_request(self):
+        self._prepare_auto_download_request()
+
+    def _on_auto_media_challenge(self):
+        self._invalidate_auto_access()
+
+    def _auto_media_challenge_error(self):
+        return AutoApiAccessError(
+            "ATFBooru 返回了验证页面而非图片，自动下载已停止。"
+            "请先手动打开 ATFBooru 完成验证，并重新登录账号后再试。"
+        )
+
+    def _on_auto_media_auth_failure(self, status: int):
+        self._invalidate_auto_access()
+
+    def _auto_media_auth_error(self, status: int):
+        return AutoApiAccessError(
+            f"ATFBooru 图片请求被拒绝（HTTP {status}），自动下载已停止。"
+            "请先手动打开 ATFBooru 完成验证，并重新登录账号后再试。"
+        )
+
+    def _auto_local_blacklist(self):
+        tags = []
+        if self._blacklist_loaded:
+            tags.extend(self._blacklist)
+        if self._account is not None:
+            raw = self._account.get("blacklisted_tags", None)
+            if raw is not None:
+                if isinstance(raw, str):
+                    raw = raw.splitlines()
+                tags.extend(raw)
+        return self._clean_tag_lines(tags)
+
+    @staticmethod
+    def _post_tag_set(post: dict):
+        tags = set()
+        for field in (
+            "tag_string",
+            "tag_string_artist",
+            "tag_string_copyright",
+            "tag_string_character",
+            "tag_string_general",
+            "tag_string_meta",
+        ):
+            tags.update(str(post.get(field) or "").lower().split())
+        return tags
+
+    @staticmethod
+    def _close_auto_api_response(resp):
+        if resp is None:
+            return
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    def _auto_api_get_json(
+        self,
+        path: str,
+        params=None,
+        timeout: int = 30,
+        retries: int = 3,
+    ):
+        if not self._has_antibot_cookie():
+            raise AutoApiAccessError(
+                "ATFBooru 自动下载需要有效的反爬验证 Cookie。"
+                "请先手动打开 ATFBooru 完成验证，并重新登录账号后再试。"
+            )
+        url = (
+            path
+            if path.startswith("http")
+            else f"{self.base_url.rstrip('/')}/{path.lstrip('/')}"
+        )
+        attempts = max(1, int(retries))
+        last_err = None
+        for attempt in range(attempts):
+            if not self._has_antibot_cookie():
+                raise AutoApiAccessError(
+                    "ATFBooru 反爬验证 Cookie 已失效。"
+                    "请先手动打开 ATFBooru 完成验证，并重新登录账号后再试。"
+                )
+            self._get_auto_limiter().acquire(api=True)
+            try:
+                resp = self._session.get(url, params=params, timeout=timeout)
+            except self.TRANSIENT_EXCEPTIONS as exc:
+                last_err = exc
+                if attempt + 1 < attempts:
+                    time.sleep(min(4.0, 0.7 * (attempt + 1)))
+                    continue
+                raise ProviderError(
+                    self._network_error_message(exc, attempts)
+                ) from exc
+
+            try:
+                status = int(resp.status_code)
+                if status == 404:
+                    raise UnavailableIllustError(
+                        "作品不存在或已被删除（HTTP 404）"
+                    )
+                if status in (401, 403):
+                    self._close_auto_api_response(resp)
+                    resp = None
+                    self._invalidate_auto_access()
+                    raise AutoApiAccessError(
+                        f"ATFBooru 官方 API 访问被拒绝（HTTP {status}）。"
+                        "请先手动打开 ATFBooru 完成验证，并重新登录账号后再试。"
+                    )
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                try:
+                    body_text = resp.text or ""
+                except Exception:
+                    body_text = ""
+                stripped = body_text.lstrip("\ufeff \t\r\n").lower()
+                is_html = (
+                    "text/html" in ctype
+                    or "application/xhtml" in ctype
+                    or stripped.startswith(("<!doctype", "<html", "<head"))
+                )
+                if is_html:
+                    self._close_auto_api_response(resp)
+                    resp = None
+                    self._invalidate_auto_access()
+                    raise AutoApiAccessError(
+                        "ATFBooru 返回了验证页面而非官方 API 数据，自动下载已停止。"
+                        "请先手动打开 ATFBooru 完成验证，并重新登录账号后再试。"
+                    )
+
+                if status in (self.TRANSIENT_STATUSES | {421}):
+                    if attempt + 1 < attempts:
+                        wait = self._retry_after_seconds(resp, attempt)
+                        self._close_auto_api_response(resp)
+                        resp = None
+                        time.sleep(wait)
+                        continue
+
+                if status != 200:
+                    raise ProviderError(
+                        f"ATFBooru 官方 API 请求失败：HTTP {status}"
+                    )
+                try:
+                    return resp.json()
+                except Exception as exc:
+                    raise ProviderError(
+                        f"ATFBooru 官方 API 返回了非 JSON 内容：{exc}"
+                    ) from exc
+            finally:
+                self._close_auto_api_response(resp)
+        raise ProviderError(
+            self._network_error_message(last_err, attempts)
+            if last_err
+            else "ATFBooru 官方 API 请求失败"
+        )
 
     def _ensure_access(self):
         if self._has_antibot_cookie():
@@ -751,23 +1014,185 @@ class ATFBooruProvider(BooruProviderBase):
         except Exception:
             return []
 
+    def get_artist_illusts(
+        self,
+        artist_id,
+        max_pages: int = 0,
+        delay: float = 0.35,
+        stop_check=None,
+        artist_name: str = "",
+        artist_account: str = "",
+    ):
+        aid = int(artist_id or 0)
+        tag = (artist_account or "").strip().lower().replace(" ", "_")
+        if not tag:
+            tag = self._artist_tags.get(aid, "")
+        if not tag and artist_name:
+            tag = artist_name.strip().lower().replace(" ", "_")
+        if not tag:
+            return []
+        if aid:
+            self._artist_tags[aid] = tag
+
+        blacklist = [t.lower() for t in self._auto_local_blacklist()]
+        blackset = set(blacklist)
+        query_parts = [tag]
+        for item in blacklist:
+            if not item.startswith("-") and ":" not in item:
+                query_parts.append("-" + item)
+        query = " ".join(query_parts).strip()
+        limit = max(1, int(self.AUTO_API_PAGE_LIMIT))
+        results = []
+        seen = set()
+        page = 1
+        while True:
+            if stop_check and stop_check():
+                break
+            if max_pages and page > int(max_pages):
+                break
+            data = self._auto_api_get_json(
+                "/posts.json",
+                params={"tags": query, "limit": limit, "page": page},
+            )
+            if not isinstance(data, list):
+                raise ProviderError("ATFBooru 官方 API 返回了意外的作品列表格式")
+            for post in data:
+                if not isinstance(post, dict):
+                    continue
+                iid = int(post.get("id") or 0)
+                if not iid or iid in seen:
+                    continue
+                seen.add(iid)
+                if blackset and (self._post_tag_set(post) & blackset):
+                    continue
+                work = self._post_to_work(post)
+                if work:
+                    results.append(work)
+            if len(data) < limit:
+                break
+            if max_pages and page >= int(max_pages):
+                break
+            page += 1
+            if delay > 0:
+                time.sleep(delay)
+        return results
+
+    def fetch_auto_feed(
+        self,
+        mode="bookmarks",
+        keyword="",
+        ranking_mode="",
+        search_sort="date_desc",
+        artist_id=None,
+        artist_name="",
+        artist_account="",
+        next_qs=None,
+    ):
+        page = max(1, int((next_qs or {}).get("page", 1) or 1))
+        norm_mode = "favorites" if mode == "bookmarks" else (mode or "latest")
+        kw = (keyword or "").strip()
+        blacklist = [t.lower() for t in self._auto_local_blacklist()]
+        blackset = set(blacklist)
+        parts = []
+        if norm_mode == "favorites":
+            username = (self._user_name or "").strip()
+            if (
+                not self.is_logged_in
+                or not self._profile_checked
+                or not username
+                or "@" in username
+            ):
+                raise AutoApiAccessError(
+                    "ATFBooru 自动下载收藏需要真实登录用户名。"
+                    "请重新登录 ATFBooru 账号后再试。"
+                )
+            parts.append(f"ordfav:{username}")
+            if kw:
+                parts.append(kw)
+        elif norm_mode == "artist":
+            tag = (artist_account or "").strip().lower().replace(" ", "_")
+            if not tag:
+                tag = self.resolve_artist_tag(artist_id, artist_name)
+            if not tag:
+                return [], None
+            parts.append(tag)
+        elif norm_mode == "following":
+            tags_list = [
+                a["tag"] for a in self.get_followed_artists() if a.get("tag")
+            ]
+            if not tags_list:
+                return [], None
+            if len(tags_list) == 1:
+                parts.append(tags_list[0])
+            else:
+                parts.extend("~" + t for t in tags_list)
+            if kw:
+                parts.append(kw)
+        elif norm_mode == "popular":
+            parts.append("order:score")
+            if kw:
+                parts.append(kw)
+        elif kw:
+            parts.append(kw)
+        for item in blacklist:
+            if not item.startswith("-") and ":" not in item:
+                parts.append("-" + item)
+        limit = max(1, int(self.AUTO_API_PAGE_LIMIT))
+        params = {"limit": limit, "page": page}
+        tags = " ".join(parts).strip()
+        if tags:
+            params["tags"] = tags
+        data = self._auto_api_get_json("/posts.json", params=params)
+        if not isinstance(data, list):
+            raise ProviderError("ATFBooru 官方 API 返回了意外的作品列表格式")
+        items = []
+        seen = set()
+        for post in data:
+            if not isinstance(post, dict):
+                continue
+            iid = int(post.get("id") or 0)
+            if not iid or iid in seen:
+                continue
+            seen.add(iid)
+            if blackset and (self._post_tag_set(post) & blackset):
+                continue
+            work = self._post_to_work(post)
+            if not work:
+                continue
+            if norm_mode == "favorites":
+                work["is_bookmarked"] = True
+            items.append(work)
+        next_cursor = {"page": page + 1} if len(data) >= limit else None
+        return items, next_cursor
+
+    def resolve_auto_downloadable_illust(self, illust_or_id):
+        if isinstance(illust_or_id, dict):
+            return illust_or_id
+        iid = int(illust_or_id)
+        data = self._auto_api_get_json(f"/posts/{iid}.json")
+        work = self._post_to_work(data if isinstance(data, dict) else {})
+        if not work:
+            raise UnavailableIllustError(f"作品 #{iid} 不存在或是不支持的格式")
+        return work
+
     def fetch_online_feed(self, mode="latest", keyword="", ranking_mode="",
                           search_sort="date_desc", artist_id=None, artist_name="",
                           next_qs=None):
         page = int((next_qs or {}).get("page", 1) or 1)
         kw = (keyword or "").strip()
+        norm_mode = "favorites" if mode == "bookmarks" else (mode or "latest")
         self._ensure_blacklist_loaded()
         blacklist = [t.lower() for t in self._clean_tag_lines(self._blacklist)]
         blackset = set(blacklist)
         parts = []
-        if mode == "artist":
+        if norm_mode == "artist":
             tag = self.resolve_artist_tag(artist_id, artist_name)
             if not tag:
                 return [], None
             if int(artist_id or 0):
                 self._artist_tags[int(artist_id)] = tag
             parts.append(tag)
-        elif mode == "following":
+        elif norm_mode == "following":
             tags_list = [a["tag"] for a in self.get_followed_artists() if a.get("tag")]
             if not tags_list:
                 return [], None
@@ -777,13 +1202,13 @@ class ATFBooruProvider(BooruProviderBase):
                 parts.extend("~" + t for t in tags_list)
             if kw:
                 parts.append(kw)
-        elif mode == "favorites":
+        elif norm_mode == "favorites":
             if not self._ensure_user_profile():
                 raise ProviderError("请先登录 ATFBooru 账号后查看收藏")
             parts.append(f"ordfav:{self._user_name}")
             if kw:
                 parts.append(kw)
-        elif mode == "popular":
+        elif norm_mode == "popular":
             parts.append("order:score")
             if kw:
                 parts.append(kw)

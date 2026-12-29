@@ -49,6 +49,7 @@ class MainWindow(FramelessMainWindow):
         self._restore_workers = {}
         self._update_check_worker = None
         self._latest_update_info = None
+        self._resuming_pending = False
         self.setWindowTitle(f"画廊 · v{APP_VERSION}")
         self.setMinimumSize(760, 500)
         self.resize(1360, 860)
@@ -56,6 +57,7 @@ class MainWindow(FramelessMainWindow):
         self._try_auto_cleanup_cache()
         self._try_auto_login()
         self._try_auto_check_update()
+        self._resume_pending_task_on_startup()
 
     def _apply_appearance(self, options):
         self.background_renderer.configure(options)
@@ -210,6 +212,7 @@ class MainWindow(FramelessMainWindow):
         self.download_page.set_source(source_id)
         self.online_page.set_source(source_id)
         self._switch_page(self.stack.currentIndex())
+        self._maybe_resume_pending_for(source_id)
 
     def _open_artist_online(self, source_id, artist_id, artist_name):
         if self.source_id != source_id:
@@ -302,8 +305,39 @@ class MainWindow(FramelessMainWindow):
             self.online_page._has_auto_loaded = False
             if self.stack.currentIndex() == 1:
                 self.online_page.ensure_auto_loaded()
-        if source_id == "pixiv" and self.download_page.resume_pending_task_if_any():
-            self.statusBar().showMessage("已恢复上次未完成的 Pixiv 下载任务", 8000)
+        self._maybe_resume_pending_for(source_id)
+
+    def _resume_pending_task_on_startup(self):
+        task = self.config.get("pending_download_task")
+        if not isinstance(task, dict):
+            return
+        source_id = task.get("source_id") or "pixiv"
+        provider = self.registry.get(source_id)
+        if provider is None or not provider.is_logged_in:
+            return
+        self._maybe_resume_pending_for(source_id)
+
+    def _maybe_resume_pending_for(self, source_id):
+        if self._resuming_pending:
+            return False
+        task = self.config.get("pending_download_task")
+        if not isinstance(task, dict):
+            return False
+        task_source = task.get("source_id") or "pixiv"
+        if task_source != source_id:
+            return False
+        self._resuming_pending = True
+        try:
+            if not self.download_page.resume_pending_task_if_any():
+                return False
+            if self.source_id != source_id:
+                self._switch_source(source_id)
+            self.statusBar().showMessage(
+                f"已恢复上次未完成的 {source_id} 下载任务", 8000
+            )
+            return True
+        finally:
+            self._resuming_pending = False
 
     def _on_pixiv_token_refreshed(self, token: str):
         """Persist a rotated Pixiv refresh_token so the next launch stays logged in."""

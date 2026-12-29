@@ -182,7 +182,8 @@ class BaseSourceProvider(ABC):
         raise NotImplementedError
 
     def download_image_bytes(
-        self, url: str, timeout: int = 30, retries: int = 4, progress_cb=None
+        self, url: str, timeout: int = 30, retries: int = 4, progress_cb=None,
+        auto_download: bool = False,
     ) -> bytes:
         """Download raw bytes of an image URL (shared by preview/download helpers)."""
         raise NotImplementedError
@@ -345,5 +346,6 @@ class BaseSourceProvider(ABC):
         delay: float = 0.2,
         stop_check=None,
         progress_cb=None,
+        auto_download: bool = False,
     ) -> Tuple[int, int]:
         raise NotImplementedError

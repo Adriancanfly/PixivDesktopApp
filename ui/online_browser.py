@@ -237,6 +237,7 @@ class OnlineBrowserWidget(QWidget):
         self.current_mode = "follow"
         self.current_artist_id: Optional[int] = None
         self.current_artist_name: str = ""
+        self.current_artist_account: str = ""
         self._current_artist_followed: bool = False
         self.next_cursor: Optional[dict] = None
         self.items: List[dict] = []
@@ -1222,6 +1223,7 @@ class OnlineBrowserWidget(QWidget):
                 "mode": self.current_mode,
                 "artist_id": self.current_artist_id,
                 "artist_name": self.current_artist_name,
+                "artist_account": self.current_artist_account,
                 "keyword": self.search_edit.text().strip(),
                 "ranking_mode": self.rank_combo.currentData() or "",
             }
@@ -1238,6 +1240,7 @@ class OnlineBrowserWidget(QWidget):
         self.current_mode = prev["mode"]
         self.current_artist_id = prev["artist_id"]
         self.current_artist_name = prev["artist_name"]
+        self.current_artist_account = prev.get("artist_account", "")
 
         self._select_mode_combo(self.current_mode)
         if self.current_mode == "artist" and self.current_artist_id:
@@ -1292,6 +1295,7 @@ class OnlineBrowserWidget(QWidget):
         self.back_btn.setVisible(False)
         self.current_artist_id = None
         self.current_artist_name = ""
+        self.current_artist_account = ""
         self._artist_follow_hint = None
         self._apply_provider_modes(provider, reset_mode=True)
         self._stop_media_workers()
@@ -1321,6 +1325,7 @@ class OnlineBrowserWidget(QWidget):
             self._select_mode_combo(default_mode)
         self.current_artist_id = None
         self.current_artist_name = ""
+        self.current_artist_account = ""
         self._artist_follow_hint = None
         self.rank_combo.setVisible(
             self.current_mode == "ranking" and self.rank_combo.count() > 0
@@ -1341,6 +1346,7 @@ class OnlineBrowserWidget(QWidget):
         self.current_mode = "search"
         self.current_artist_id = None
         self.current_artist_name = ""
+        self.current_artist_account = ""
         self._artist_follow_hint = None
         self._select_mode_combo("search")
         self.rank_combo.setVisible(False)
@@ -1370,13 +1376,38 @@ class OnlineBrowserWidget(QWidget):
                 return bool(it.get("artist_is_followed"))
         return None
 
-    def load_artist(self, artist_id: int, artist_name: str):
+    def _infer_artist_account(self, artist_id, artist_name: str = "") -> str:
+        aid = int(artist_id or 0)
+        for it in self.items:
+            if int(it.get("artist_id", 0) or 0) == aid:
+                acc = str(it.get("artist_account") or "").strip()
+                if acc:
+                    return acc
+        for it in self.artists:
+            if int(it.get("artist_id", 0) or 0) == aid:
+                acc = str(it.get("account") or it.get("artist_account") or "").strip()
+                if acc:
+                    return acc
+        for page in self._feed_pages:
+            for it in page.get("items") or []:
+                if int(it.get("artist_id", 0) or 0) == aid:
+                    acc = str(it.get("artist_account") or "").strip()
+                    if acc:
+                        return acc
+        name = (artist_name or "").strip()
+        return name.lower().replace(" ", "_") if name else ""
+
+    def load_artist(self, artist_id: int, artist_name: str, artist_account: str = ""):
         if self.current_mode == "artist" and self.current_artist_id == artist_id:
             return
         self._push_history()
         self.current_mode = "artist"
         self.current_artist_id = artist_id
         self.current_artist_name = artist_name
+        self.current_artist_account = (
+            (artist_account or "").strip()
+            or self._infer_artist_account(artist_id, artist_name)
+        )
         # Reuse the follow state already present on feed works to avoid a wrong
         # "+ 关注画师" flash before the artist feed returns.
         state = self._guess_follow_state(artist_id)
@@ -1532,6 +1563,8 @@ class OnlineBrowserWidget(QWidget):
             if not self.current_artist_name and first.get("artist_name"):
                 self.current_artist_name = first["artist_name"]
                 self.artist_name_lbl.setText(self.current_artist_name)
+            if not self.current_artist_account and first.get("artist_account"):
+                self.current_artist_account = str(first["artist_account"]).strip()
             if "artist_is_followed" in first:
                 followed_now = bool(first.get("artist_is_followed"))
                 self._current_artist_followed = followed_now
@@ -1771,6 +1804,7 @@ class OnlineBrowserWidget(QWidget):
             self.current_artist_id,
             target,
             name=self.current_artist_name or "",
+            account=self.current_artist_account or "",
             source=self.active_source,
         )
         self._refresh_header_exclude_btn()
@@ -1800,6 +1834,7 @@ class OnlineBrowserWidget(QWidget):
             config=self.config,
             artist_id=self.current_artist_id,
             artist_name=self.current_artist_name,
+            artist_account=self.current_artist_account,
             include_r18=include_r18,
         )
         self._artist_dl_worker = w

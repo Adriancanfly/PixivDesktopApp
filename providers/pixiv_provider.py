@@ -45,7 +45,8 @@ class PixivProvider(BaseSourceProvider):
         ]
 
     def download_image_bytes(
-        self, url: str, timeout: int = 30, retries: int = 4, progress_cb=None
+        self, url: str, timeout: int = 30, retries: int = 4, progress_cb=None,
+        auto_download: bool = False,
     ) -> bytes:
         return self.client.download_image_bytes(
             url, timeout=timeout, retries=retries, progress_cb=progress_cb
@@ -189,6 +190,7 @@ class PixivProvider(BaseSourceProvider):
         stop_check=None,
         progress_cb=None,
         config=None,
+        auto_download: bool = False,
     ) -> Tuple[int, int]:
         illust = dict(illust)
         illust["source"] = self.source_id

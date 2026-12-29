@@ -166,6 +166,106 @@ def _remove_local_thumb_cache(illust_id: int):
         pass
 
 
+def _client_source(client) -> str:
+    source = getattr(client, "source_id", None)
+    if source:
+        return str(source)
+    inner = getattr(client, "client", None)
+    source = getattr(inner, "source_id", None) if inner is not None else None
+    return str(source) if source else "pixiv"
+
+
+def _download_illust(
+    client,
+    *,
+    illust,
+    download_dir,
+    db,
+    skip_existing=True,
+    write_sidecar_json=True,
+    delay=0.2,
+    stop_check=None,
+    progress_cb=None,
+):
+    kwargs = {
+        "illust": illust,
+        "download_dir": download_dir,
+        "db": db,
+        "skip_existing": skip_existing,
+        "write_sidecar_json": write_sidecar_json,
+        "delay": delay,
+        "stop_check": stop_check,
+        "progress_cb": progress_cb,
+    }
+    if getattr(client, "auto_download_uses_api", False):
+        kwargs["auto_download"] = True
+    return client.download_illust_to_library(**kwargs)
+
+
+def _resolve_auto_illust(client, illust_or_id):
+    resolver = getattr(client, "resolve_auto_downloadable_illust", None)
+    if resolver is not None:
+        resolved = resolver(illust_or_id)
+        if isinstance(resolved, tuple):
+            return resolved
+        return resolved, ("ok" if resolved else "unavailable")
+    return client.resolve_downloadable_illust(illust_or_id)
+
+
+def _fetch_auto_feed(
+    client,
+    *,
+    mode,
+    keyword="",
+    ranking_mode="",
+    search_sort="date_desc",
+    artist_id=None,
+    artist_name="",
+    next_qs=None,
+):
+    auto_fetch = getattr(client, "fetch_auto_feed", None)
+    if auto_fetch is not None:
+        return auto_fetch(
+            mode=mode,
+            keyword=keyword,
+            ranking_mode=ranking_mode,
+            search_sort=search_sort,
+            artist_id=artist_id,
+            artist_name=artist_name,
+            next_qs=next_qs,
+        )
+    return client.fetch_online_feed(
+        mode=mode,
+        keyword=keyword,
+        ranking_mode=ranking_mode,
+        search_sort=search_sort,
+        artist_id=artist_id,
+        artist_name=artist_name,
+        next_qs=next_qs,
+    )
+
+
+def _get_artist_illusts(
+    client,
+    artist_id,
+    *,
+    max_pages=0,
+    delay=0.35,
+    stop_check=None,
+    artist_name="",
+    artist_account="",
+):
+    kwargs = {
+        "max_pages": max_pages,
+        "delay": delay,
+        "stop_check": stop_check,
+    }
+    if getattr(client, "auto_download_uses_api", False):
+        kwargs["artist_name"] = artist_name
+        kwargs["artist_account"] = artist_account
+    return client.get_artist_illusts(int(artist_id), **kwargs)
+
+
 def _retry_missed_and_failed(
     client,
     db,
@@ -178,8 +278,9 @@ def _retry_missed_and_failed(
     illust_saved,
 ) -> dict:
     """Retry previously failed downloads and incomplete local artworks before main scan."""
-    failed_rows = db.get_failed_downloads(source_mode=source_mode)
-    incomplete_ids = db.get_incomplete_local_illust_ids()
+    source = _client_source(client)
+    failed_rows = db.get_failed_downloads(source_mode=source_mode, source=source)
+    incomplete_ids = db.get_incomplete_local_illust_ids(source=source)
 
     seen = set()
     queue = []
@@ -214,20 +315,32 @@ def _retry_missed_and_failed(
             break
         progress.emit(idx, len(queue), f"补检遗漏/失败 {idx}/{len(queue)} (#{iid})")
         try:
-            resolved, status = client.resolve_downloadable_illust(iid)
+            resolved, status = _resolve_auto_illust(client, iid)
+        except UnavailableIllustError as e:
+            unavail_total += 1
+            db.clear_failed_download(iid, source=source)
+            log_msg.emit(f"  ⊘ 跳过补下 #{iid}：{e}")
+            continue
         except Exception as e:
+            if getattr(e, "abort_auto_download", False):
+                raise
             err_total += 1
-            db.record_failed_download(iid, source_mode=source_mode, reason=str(e))
+            db.record_failed_download(
+                iid, source_mode=source_mode, reason=str(e), source=source
+            )
             continue
 
         if status == "unavailable" or not resolved:
             if status == "unavailable":
                 unavail_total += 1
-                db.clear_failed_download(iid)
+                db.clear_failed_download(iid, source=source)
                 log_msg.emit(f"  ⊘ 跳过补下 #{iid}：作品已删除、私密或受限制")
             else:
                 err_total += 1
-                db.record_failed_download(iid, source_mode=source_mode, reason="校验失败（网络错误）")
+                db.record_failed_download(
+                    iid, source_mode=source_mode,
+                    reason="校验失败（网络错误）", source=source,
+                )
             continue
 
         if not include_r18 and int(resolved.get("x_restrict", 0) or 0) > 0:
@@ -237,7 +350,8 @@ def _retry_missed_and_failed(
             resolved["is_bookmarked"] = True
 
         try:
-            dl_cnt, sk_cnt = client.download_illust_to_library(
+            dl_cnt, sk_cnt = _download_illust(
+                client,
                 illust=resolved,
                 download_dir=download_dir,
                 db=db,
@@ -246,9 +360,9 @@ def _retry_missed_and_failed(
                 delay=dl_delay,
                 stop_check=stop_check,
             )
-            db.clear_failed_download(iid)
+            db.clear_failed_download(iid, source=source)
             if source_mode == "bookmarks":
-                db.set_illust_bookmarked(iid, True)
+                db.set_illust_bookmarked(iid, True, source=source)
             dl_total += dl_cnt
             sk_total += sk_cnt
             if dl_cnt > 0:
@@ -257,9 +371,11 @@ def _retry_missed_and_failed(
                 illust_saved.emit(iid)
         except UnavailableIllustError as e:
             unavail_total += 1
-            db.clear_failed_download(iid)
+            db.clear_failed_download(iid, source=source)
             log_msg.emit(f"  ⊘ {e}")
         except Exception as e:
+            if getattr(e, "abort_auto_download", False):
+                raise
             err_total += 1
             db.record_failed_download(
                 iid,
@@ -268,6 +384,7 @@ def _retry_missed_and_failed(
                 artist_id=int(resolved.get("artist_id", 0) or 0),
                 artist_name=resolved.get("artist_name", ""),
                 reason=str(e),
+                source=source,
             )
             log_msg.emit(f"  ! 补检下载 #{iid} 仍失败: {e}")
 
@@ -316,6 +433,7 @@ class AutoDownloadFollowingWorker(QThread):
         self.client = client
         self.db = db
         self.config = config
+        self._source = _client_source(client)
         self.include_private = include_private
         self.include_r18 = include_r18
         self.max_pages_per_artist = max_pages_per_artist
@@ -333,7 +451,9 @@ class AutoDownloadFollowingWorker(QThread):
         self._last_remote_artist_check = now
         try:
             new_artists_page, _ = self.client.fetch_following_artists_page(restrict="public")
-        except Exception:
+        except Exception as e:
+            if getattr(e, "abort_auto_download", False):
+                raise
             return
         fresh = [a for a in (new_artists_page or []) if a.get("artist_id") not in self._known_artist_ids]
         for a in fresh:
@@ -341,17 +461,23 @@ class AutoDownloadFollowingWorker(QThread):
             aname = a.get("name", "")
             self._known_artist_ids.add(aid)
             try:
-                self.db.upsert_artist(aid, aname, a.get("account", ""), is_followed=True)
-                if self.db.is_artist_excluded_from_auto(aid):
+                self.db.upsert_artist(
+                    aid, aname, a.get("account", ""), is_followed=True,
+                    source=self._source,
+                )
+                if self.db.is_artist_excluded_from_auto(aid, source=self._source):
                     self.log_msg.emit(
                         f"  ⊘ 检测到新关注画师 {aname} (ID: {aid})，但已设为排除自动下载，已跳过。"
                     )
                     continue
-                illusts = self.client.get_artist_illusts(
+                illusts = _get_artist_illusts(
+                    self.client,
                     aid,
                     max_pages=self.max_pages_per_artist,
                     delay=req_delay,
                     stop_check=self._is_stopped,
+                    artist_name=aname,
+                    artist_account=a.get("account", ""),
                 )
                 if illusts:
                     for il in reversed(illusts):
@@ -359,7 +485,9 @@ class AutoDownloadFollowingWorker(QThread):
                     self.log_msg.emit(
                         f"  ⚡ 检测到外部新关注画师：{aname} (ID: {aid})，已将 {len(illusts)} 件作品插队至队列最前面！"
                     )
-            except Exception:
+            except Exception as e:
+                if getattr(e, "abort_auto_download", False):
+                    raise
                 pass
 
     def enqueue_priority(self, illust: dict):
@@ -390,7 +518,8 @@ class AutoDownloadFollowingWorker(QThread):
                     self.progress.emit(p_num, max(1, p_tot), f"⚡ 插队下载 #{_iid} ({p_num}/{p_tot})")
 
             try:
-                dl_cnt, sk_cnt = self.client.download_illust_to_library(
+                dl_cnt, sk_cnt = _download_illust(
+                    self.client,
                     illust=pil,
                     download_dir=download_dir,
                     db=self.db,
@@ -400,16 +529,18 @@ class AutoDownloadFollowingWorker(QThread):
                     stop_check=self._is_stopped,
                     progress_cb=_pprog,
                 )
-                self.db.clear_failed_download(iid)
+                self.db.clear_failed_download(iid, source=self._source)
                 counters["dl"] += dl_cnt
                 counters["sk"] += sk_cnt
                 if dl_cnt > 0:
                     self.log_msg.emit(f"  ✓ ⚡ 插队完成 #{iid} ({dl_cnt} 张)")
                     self.illust_saved.emit(iid)
             except UnavailableIllustError as e:
-                self.db.clear_failed_download(iid)
+                self.db.clear_failed_download(iid, source=self._source)
                 self.log_msg.emit(f"  ⊘ ⚡ {e}")
             except Exception as e:
+                if getattr(e, "abort_auto_download", False):
+                    raise
                 counters["err"] += 1
                 self.db.record_failed_download(
                     iid,
@@ -418,6 +549,7 @@ class AutoDownloadFollowingWorker(QThread):
                     artist_id=int(pil.get("artist_id", 0) or 0),
                     artist_name=pil.get("artist_name", ""),
                     reason=str(e),
+                    source=self._source,
                 )
                 self.log_msg.emit(f"  ! ⚡ 插队下载 #{iid} 失败: {e}")
 
@@ -442,11 +574,12 @@ class AutoDownloadFollowingWorker(QThread):
             for a in artists:
                 self._known_artist_ids.add(a["artist_id"])
                 self.db.upsert_artist(
-                    a["artist_id"], a["name"], a.get("account", ""), is_followed=True
+                    a["artist_id"], a["name"], a.get("account", ""), is_followed=True,
+                    source=self._source,
                 )
             self._last_remote_artist_check = time.monotonic()
 
-            excluded_ids = self.db.get_excluded_auto_artist_ids()
+            excluded_ids = self.db.get_excluded_auto_artist_ids(source=self._source)
             total_artists = len(artists)
             excl_note = f"（其中 {len(excluded_ids)} 位已设排除自动下载）" if excluded_ids else ""
             self.log_msg.emit(f"共找到 {total_artists} 位关注画师{excl_note}，开始扫描作品…")
@@ -473,7 +606,9 @@ class AutoDownloadFollowingWorker(QThread):
 
                 aid = artist["artist_id"]
                 aname = artist["name"]
-                if aid in excluded_ids or self.db.is_artist_excluded_from_auto(aid):
+                if aid in excluded_ids or self.db.is_artist_excluded_from_auto(
+                    aid, source=self._source
+                ):
                     self.log_msg.emit(
                         f"[{idx}/{total_artists}] ⊘ 跳过已排除自动下载画师: {aname} (ID: {aid})"
                     )
@@ -482,13 +617,18 @@ class AutoDownloadFollowingWorker(QThread):
                 self.log_msg.emit(f"[{idx}/{total_artists}] 扫描画师: {aname} (ID: {aid})")
 
                 try:
-                    illusts = self.client.get_artist_illusts(
+                    illusts = _get_artist_illusts(
+                        self.client,
                         aid,
                         max_pages=self.max_pages_per_artist,
                         delay=req_delay,
                         stop_check=self._is_stopped,
+                        artist_name=aname,
+                        artist_account=artist.get("account", ""),
                     )
                 except Exception as e:
+                    if getattr(e, "abort_auto_download", False):
+                        raise
                     total_errors += 1
                     self.log_msg.emit(f"  ! 获取画师 {aname} 作品失败: {e}")
                     continue
@@ -519,7 +659,8 @@ class AutoDownloadFollowingWorker(QThread):
                             )
 
                     try:
-                        dl_cnt, sk_cnt = self.client.download_illust_to_library(
+                        dl_cnt, sk_cnt = _download_illust(
+                            self.client,
                             illust=il,
                             download_dir=download_dir,
                             db=self.db,
@@ -529,7 +670,9 @@ class AutoDownloadFollowingWorker(QThread):
                             stop_check=self._is_stopped,
                             progress_cb=_on_img_prog,
                         )
-                        self.db.clear_failed_download(il["illust_id"])
+                        self.db.clear_failed_download(
+                            il["illust_id"], source=self._source
+                        )
                         total_downloaded += dl_cnt
                         total_skipped += sk_cnt
                         if dl_cnt > 0:
@@ -539,9 +682,13 @@ class AutoDownloadFollowingWorker(QThread):
                             )
                             self.illust_saved.emit(il["illust_id"])
                     except UnavailableIllustError as e:
-                        self.db.clear_failed_download(il["illust_id"])
+                        self.db.clear_failed_download(
+                            il["illust_id"], source=self._source
+                        )
                         self.log_msg.emit(f"  ⊘ {e}")
                     except Exception as e:
+                        if getattr(e, "abort_auto_download", False):
+                            raise
                         total_errors += 1
                         self.db.record_failed_download(
                             il["illust_id"],
@@ -550,6 +697,7 @@ class AutoDownloadFollowingWorker(QThread):
                             artist_id=int(il.get("artist_id", 0) or 0),
                             artist_name=il.get("artist_name", ""),
                             reason=str(e),
+                            source=self._source,
                         )
                         self.log_msg.emit(f"  ! 下载 #{il['illust_id']} 失败: {e}")
 
@@ -944,6 +1092,7 @@ class AutoDownloadBookmarksWorker(QThread):
         self.client = client
         self.db = db
         self.config = config
+        self._source = _client_source(client)
         self.include_r18 = include_r18
         self.max_pages = max_pages
         self._stop_flag = False
@@ -959,14 +1108,16 @@ class AutoDownloadBookmarksWorker(QThread):
             return
         self._last_remote_bm_check = now
         try:
-            page1, _ = self.client.fetch_online_feed(mode="bookmarks", next_qs=None)
-        except Exception:
+            page1, _ = _fetch_auto_feed(self.client, mode="bookmarks", next_qs=None)
+        except Exception as e:
+            if getattr(e, "abort_auto_download", False):
+                raise
             return
         fresh = [il for il in (page1 or []) if int(il["illust_id"]) not in self._known_bookmark_ids]
         if not fresh:
             return
         try:
-            self.db.upsert_online_bookmarks_batch(fresh)
+            self.db.upsert_online_bookmarks_batch(fresh, source=self._source)
         except Exception:
             pass
         for il in reversed(fresh):
@@ -1006,7 +1157,8 @@ class AutoDownloadBookmarksWorker(QThread):
                     self.progress.emit(p_num, max(1, p_tot), f"⚡ 插队下载 #{_iid} ({p_num}/{p_tot})")
 
             try:
-                dl, sk = self.client.download_illust_to_library(
+                dl, sk = _download_illust(
+                    self.client,
                     illust=pil,
                     download_dir=download_dir,
                     db=self.db,
@@ -1016,17 +1168,19 @@ class AutoDownloadBookmarksWorker(QThread):
                     stop_check=lambda: self._stop_flag,
                     progress_cb=_pprog,
                 )
-                self.db.set_illust_bookmarked(iid, True)
-                self.db.clear_failed_download(iid)
+                self.db.set_illust_bookmarked(iid, True, source=self._source)
+                self.db.clear_failed_download(iid, source=self._source)
                 counters["dl"] += dl
                 counters["sk"] += sk
                 if dl > 0:
                     self.log_msg.emit(f"  ✓ ⚡ 新收藏插队完成 #{iid} ({dl} 张)")
                     self.illust_saved.emit(iid)
             except UnavailableIllustError as e:
-                self.db.clear_failed_download(iid)
+                self.db.clear_failed_download(iid, source=self._source)
                 self.log_msg.emit(f"  ⊘ ⚡ {e}")
             except Exception as e:
+                if getattr(e, "abort_auto_download", False):
+                    raise
                 counters["err"] += 1
                 self.db.record_failed_download(
                     iid,
@@ -1035,6 +1189,7 @@ class AutoDownloadBookmarksWorker(QThread):
                     artist_id=int(pil.get("artist_id", 0) or 0),
                     artist_name=pil.get("artist_name", ""),
                     reason=str(e),
+                    source=self._source,
                 )
                 self.log_msg.emit(f"  ! ⚡ 插队下载 #{iid} 失败: {e}")
 
@@ -1051,7 +1206,9 @@ class AutoDownloadBookmarksWorker(QThread):
 
             self.log_msg.emit("开始扫描线上「我的收藏」列表（下载期间每 60 秒自动检测外部新收藏并插队）…")
             try:
-                self._known_bookmark_ids = set(self.db.get_online_bookmark_ids())
+                self._known_bookmark_ids = set(
+                    self.db.get_online_bookmark_ids(source=self._source)
+                )
             except Exception:
                 self._known_bookmark_ids = set()
             self._last_remote_bm_check = time.monotonic()
@@ -1080,14 +1237,18 @@ class AutoDownloadBookmarksWorker(QThread):
                     self.log_msg.emit(f"已达到最大翻页限制（{self.max_pages} 页），停止扫描。")
                     break
 
-                illusts, next_qs = self.client.fetch_online_feed(mode="bookmarks", next_qs=next_qs)
+                illusts, next_qs = _fetch_auto_feed(
+                    self.client, mode="bookmarks", next_qs=next_qs
+                )
                 page += 1
                 if not illusts:
                     break
 
                 # Sync tags into online_bookmarks cache at zero extra API cost
                 try:
-                    self.db.upsert_online_bookmarks_batch(illusts)
+                    self.db.upsert_online_bookmarks_batch(
+                        illusts, source=self._source
+                    )
                 except Exception:
                     pass
 
@@ -1119,7 +1280,8 @@ class AutoDownloadBookmarksWorker(QThread):
 
                     try:
                         il["is_bookmarked"] = True
-                        dl, sk = self.client.download_illust_to_library(
+                        dl, sk = _download_illust(
+                            self.client,
                             illust=il,
                             download_dir=download_dir,
                             db=self.db,
@@ -1129,17 +1291,19 @@ class AutoDownloadBookmarksWorker(QThread):
                             stop_check=lambda: self._stop_flag,
                             progress_cb=_img_prog,
                         )
-                        self.db.set_illust_bookmarked(iid, True)
-                        self.db.clear_failed_download(iid)
+                        self.db.set_illust_bookmarked(iid, True, source=self._source)
+                        self.db.clear_failed_download(iid, source=self._source)
                         total_dl += dl
                         total_sk += sk
                         if dl > 0:
                             self.log_msg.emit(f"  ✓ #{iid} {il.get('title', '')}（新下载 {dl} 张）")
                             self.illust_saved.emit(iid)
                     except UnavailableIllustError as e:
-                        self.db.clear_failed_download(iid)
+                        self.db.clear_failed_download(iid, source=self._source)
                         self.log_msg.emit(f"  ⊘ {e}")
                     except Exception as e:
+                        if getattr(e, "abort_auto_download", False):
+                            raise
                         total_err += 1
                         self.db.record_failed_download(
                             iid,
@@ -1148,6 +1312,7 @@ class AutoDownloadBookmarksWorker(QThread):
                             artist_id=int(il.get("artist_id", 0) or 0),
                             artist_name=il.get("artist_name", ""),
                             reason=str(e),
+                            source=self._source,
                         )
                         self.log_msg.emit(f"  ✗ #{iid} 下载失败：{e}")
 
@@ -1332,13 +1497,16 @@ class DownloadArtistAllWorker(QThread):
         artist_id: int,
         artist_name: str = "",
         include_r18: bool = True,
+        artist_account: str = "",
     ):
         super().__init__()
         self.client = client
         self.db = db
         self.config = config
+        self._source = _client_source(client)
         self.artist_id = int(artist_id)
         self.artist_name = artist_name or f"画师 {artist_id}"
+        self.artist_account = artist_account or ""
         self.include_r18 = bool(include_r18)
         self._stop_flag = False
 
@@ -1357,11 +1525,14 @@ class DownloadArtistAllWorker(QThread):
             dl_delay = float(self.config.get("download_delay_sec", 0.25))
 
             self.progress.emit(0, 1, f"正在扫描画师 {self.artist_name} 的全部作品列表…")
-            illusts = self.client.get_artist_illusts(
+            illusts = _get_artist_illusts(
+                self.client,
                 self.artist_id,
                 max_pages=0,
                 delay=req_delay,
                 stop_check=self._is_stopped,
+                artist_name=self.artist_name,
+                artist_account=self.artist_account,
             )
             total = len(illusts)
             if total == 0:
@@ -1391,7 +1562,8 @@ class DownloadArtistAllWorker(QThread):
                 iid = int(il["illust_id"])
                 self.progress.emit(idx, total, f"下载画师作品 {idx}/{total} (#{iid})")
                 try:
-                    dl_cnt, sk_cnt = self.client.download_illust_to_library(
+                    dl_cnt, sk_cnt = _download_illust(
+                        self.client,
                         illust=il,
                         download_dir=download_dir,
                         db=self.db,
@@ -1400,15 +1572,17 @@ class DownloadArtistAllWorker(QThread):
                         delay=dl_delay,
                         stop_check=self._is_stopped,
                     )
-                    self.db.clear_failed_download(iid)
+                    self.db.clear_failed_download(iid, source=self._source)
                     dl_total += dl_cnt
                     sk_total += sk_cnt
                     if dl_cnt > 0:
                         self.illust_saved.emit(iid)
                 except UnavailableIllustError:
                     unavail_total += 1
-                    self.db.clear_failed_download(iid)
+                    self.db.clear_failed_download(iid, source=self._source)
                 except Exception as e:
+                    if getattr(e, "abort_auto_download", False):
+                        raise
                     err_total += 1
                     self.db.record_failed_download(
                         iid,
@@ -1417,6 +1591,7 @@ class DownloadArtistAllWorker(QThread):
                         artist_id=self.artist_id,
                         artist_name=il.get("artist_name", "") or self.artist_name,
                         reason=str(e),
+                        source=self._source,
                     )
 
             self.finished_summary.emit({
