@@ -898,7 +898,13 @@ class ATFBooruProvider(BooruProviderBase):
             FeedMode("favorites", "我的收藏", requires_login=True),
         ]
 
-    def _post_to_work(self, post: dict):
+    def _post_to_work(
+        self,
+        post: dict,
+        preferred_artist_id=None,
+        preferred_artist_name: str = "",
+        preferred_artist_account: str = "",
+    ):
         if not isinstance(post, dict):
             return None
         if post.get("is_deleted") or post.get("is_banned"):
@@ -911,17 +917,42 @@ class ATFBooruProvider(BooruProviderBase):
             return None
         rating = (post.get("rating") or "g").lower()
         x_restrict = 2 if rating == "e" else (1 if rating in ("q", "s") else 0)
-        artist_tags = (post.get("tag_string_artist") or "").split()
-        if artist_tags:
-            primary = artist_tags[0]
-            artist_name = primary.replace("_", " ")
-            artist_account = primary
+        preferred_aid = int(preferred_artist_id or 0)
+        preferred_tag = (
+            (preferred_artist_account or "").strip().lower().replace(" ", "_")
+        )
+        if not preferred_tag and preferred_aid:
+            preferred_tag = self._artist_tags.get(preferred_aid, "")
+        if not preferred_tag and preferred_artist_name:
+            preferred_tag = preferred_artist_name.strip().lower().replace(" ", "_")
+        if preferred_tag or preferred_aid:
+            if preferred_tag:
+                artist_account = preferred_tag
+                artist_name = (
+                    (preferred_artist_name or "").strip()
+                    or preferred_tag.replace("_", " ")
+                )
+            else:
+                artist_account = ""
+                artist_name = (
+                    (preferred_artist_name or "").strip()
+                    or f"画师 #{preferred_aid}"
+                )
+            artist_id = preferred_aid or self.remember_artist(preferred_tag)
+            if preferred_tag:
+                self.register_artist(artist_id, artist_name, artist_account)
         else:
-            up = int(post.get("uploader_id") or 0)
-            primary = f"uploader_{up}" if up else "unknown"
-            artist_name = f"上传者 #{up}" if up else "未知画师"
-            artist_account = primary
-        artist_id = self.remember_artist(primary)
+            artist_tags = (post.get("tag_string_artist") or "").split()
+            if artist_tags:
+                primary = artist_tags[0]
+                artist_name = primary.replace("_", " ")
+                artist_account = primary
+            else:
+                up = int(post.get("uploader_id") or 0)
+                primary = f"uploader_{up}" if up else "unknown"
+                artist_name = f"上传者 #{up}" if up else "未知画师"
+                artist_account = primary
+            artist_id = self.remember_artist(primary)
         tags = []
         seen = set()
         for field in (
@@ -1065,7 +1096,12 @@ class ATFBooruProvider(BooruProviderBase):
                 seen.add(iid)
                 if blackset and (self._post_tag_set(post) & blackset):
                     continue
-                work = self._post_to_work(post)
+                work = self._post_to_work(
+                    post,
+                    preferred_artist_id=aid,
+                    preferred_artist_name=artist_name,
+                    preferred_artist_account=tag,
+                )
                 if work:
                     results.append(work)
             if len(data) < limit:
@@ -1094,6 +1130,9 @@ class ATFBooruProvider(BooruProviderBase):
         blacklist = [t.lower() for t in self._auto_local_blacklist()]
         blackset = set(blacklist)
         parts = []
+        preferred_artist_id = 0
+        preferred_artist_name = ""
+        preferred_artist_account = ""
         if norm_mode == "favorites":
             username = (self._user_name or "").strip()
             if (
@@ -1115,6 +1154,9 @@ class ATFBooruProvider(BooruProviderBase):
                 tag = self.resolve_artist_tag(artist_id, artist_name)
             if not tag:
                 return [], None
+            preferred_artist_id = int(artist_id or 0)
+            preferred_artist_name = artist_name
+            preferred_artist_account = tag
             parts.append(tag)
         elif norm_mode == "following":
             tags_list = [
@@ -1156,7 +1198,12 @@ class ATFBooruProvider(BooruProviderBase):
             seen.add(iid)
             if blackset and (self._post_tag_set(post) & blackset):
                 continue
-            work = self._post_to_work(post)
+            work = self._post_to_work(
+                post,
+                preferred_artist_id=preferred_artist_id,
+                preferred_artist_name=preferred_artist_name,
+                preferred_artist_account=preferred_artist_account,
+            )
             if not work:
                 continue
             if norm_mode == "favorites":
@@ -1177,7 +1224,7 @@ class ATFBooruProvider(BooruProviderBase):
 
     def fetch_online_feed(self, mode="latest", keyword="", ranking_mode="",
                           search_sort="date_desc", artist_id=None, artist_name="",
-                          next_qs=None):
+                          artist_account="", next_qs=None):
         page = int((next_qs or {}).get("page", 1) or 1)
         kw = (keyword or "").strip()
         norm_mode = "favorites" if mode == "bookmarks" else (mode or "latest")
@@ -1185,10 +1232,18 @@ class ATFBooruProvider(BooruProviderBase):
         blacklist = [t.lower() for t in self._clean_tag_lines(self._blacklist)]
         blackset = set(blacklist)
         parts = []
+        preferred_artist_id = 0
+        preferred_artist_name = ""
+        preferred_artist_account = ""
         if norm_mode == "artist":
-            tag = self.resolve_artist_tag(artist_id, artist_name)
+            tag = (artist_account or "").strip().lower().replace(" ", "_")
+            if not tag:
+                tag = self.resolve_artist_tag(artist_id, artist_name)
             if not tag:
                 return [], None
+            preferred_artist_id = int(artist_id or 0)
+            preferred_artist_name = artist_name
+            preferred_artist_account = tag
             if int(artist_id or 0):
                 self._artist_tags[int(artist_id)] = tag
             parts.append(tag)
@@ -1230,7 +1285,12 @@ class ATFBooruProvider(BooruProviderBase):
                 post_tags = {t.lower() for t in (post.get("tag_string") or "").split()}
                 if post_tags & blackset:
                     continue
-            work = self._post_to_work(post)
+            work = self._post_to_work(
+                post,
+                preferred_artist_id=preferred_artist_id,
+                preferred_artist_name=preferred_artist_name,
+                preferred_artist_account=preferred_artist_account,
+            )
             if work:
                 items.append(work)
         next_cursor = {"page": page + 1} if len(data) >= self.PAGE_LIMIT else None

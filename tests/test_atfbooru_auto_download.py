@@ -248,6 +248,74 @@ class ATFBooruAutoApiTests(unittest.TestCase):
 
 
 class ATFBooruAutoListTests(unittest.TestCase):
+    def test_post_to_work_without_artist_context_keeps_first_artist(self):
+        provider = _provider_with_cookie()
+        work = provider._post_to_work(
+            _post(1, tag_string_artist="alice_artist bob_artist")
+        )
+        self.assertEqual(work["artist_id"], provider.remember_artist("alice_artist"))
+        self.assertEqual(work["artist_account"], "alice_artist")
+        self.assertEqual(work["artist_name"], "alice artist")
+
+    def test_get_artist_illusts_attributes_multi_artist_post_to_requested_artist(self):
+        provider = _provider_with_cookie()
+        provider._blacklist_loaded = True
+        bob_id = provider.remember_artist("bob_artist")
+        post = _post(1, tag_string_artist="alice_artist bob_artist")
+        with patch.object(provider, "_auto_api_get_json", return_value=[post]):
+            works = provider.get_artist_illusts(
+                bob_id,
+                artist_name="Bob Artist",
+                artist_account="bob_artist",
+                delay=0.0,
+            )
+        self.assertEqual(len(works), 1)
+        work = works[0]
+        self.assertEqual(work["artist_id"], bob_id)
+        self.assertEqual(work["artist_account"], "bob_artist")
+        self.assertEqual(work["artist_name"], "Bob Artist")
+        self.assertEqual(
+            {tag["name"] for tag in work["tags"]},
+            {"alice_artist", "bob_artist"},
+        )
+
+    def test_fetch_auto_feed_artist_attributes_multi_artist_post_to_requested_artist(self):
+        provider = _provider_with_cookie()
+        provider._blacklist_loaded = True
+        bob_id = provider.remember_artist("bob_artist")
+        post = _post(2, tag_string_artist="alice_artist bob_artist")
+        with patch.object(provider, "_auto_api_get_json", return_value=[post]):
+            items, cursor = provider.fetch_auto_feed(
+                mode="artist",
+                artist_id=bob_id,
+                artist_name="Bob Artist",
+                artist_account="bob_artist",
+                next_qs={"page": 1},
+            )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["artist_id"], bob_id)
+        self.assertEqual(items[0]["artist_account"], "bob_artist")
+        self.assertEqual(items[0]["artist_name"], "Bob Artist")
+        self.assertIsNone(cursor)
+
+    def test_fetch_online_feed_artist_attributes_multi_artist_post_to_requested_artist(self):
+        provider = _provider_with_cookie()
+        provider._blacklist_loaded = True
+        bob_id = provider.remember_artist("bob_artist")
+        post = _post(3, tag_string_artist="alice_artist bob_artist")
+        with patch.object(provider, "_get_json", return_value=[post]):
+            items, cursor = provider.fetch_online_feed(
+                mode="artist",
+                artist_id=bob_id,
+                artist_name="Bob Artist",
+                artist_account="bob_artist",
+            )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["artist_id"], bob_id)
+        self.assertEqual(items[0]["artist_account"], "bob_artist")
+        self.assertEqual(items[0]["artist_name"], "Bob Artist")
+        self.assertIsNone(cursor)
+
     def test_get_artist_illusts_paginates_official_api_and_uses_account_tag(self):
         provider = _provider_with_cookie()
         provider.AUTO_API_PAGE_LIMIT = 2

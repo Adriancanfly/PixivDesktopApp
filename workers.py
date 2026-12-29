@@ -395,6 +395,7 @@ def _fetch_auto_feed(
     search_sort="date_desc",
     artist_id=None,
     artist_name="",
+    artist_account="",
     next_qs=None,
 ):
     auto_fetch = getattr(client, "fetch_auto_feed", None)
@@ -406,6 +407,7 @@ def _fetch_auto_feed(
             search_sort=search_sort,
             artist_id=artist_id,
             artist_name=artist_name,
+            artist_account=artist_account,
             next_qs=next_qs,
         )
     return client.fetch_online_feed(
@@ -415,6 +417,7 @@ def _fetch_auto_feed(
         search_sort=search_sort,
         artist_id=artist_id,
         artist_name=artist_name,
+        artist_account=artist_account,
         next_qs=next_qs,
     )
 
@@ -968,6 +971,7 @@ class OnlineFeedWorker(QThread):
         search_sort: str = "date_desc",
         artist_id: Optional[int] = None,
         artist_name: str = "",
+        artist_account: str = "",
         next_qs: Optional[dict] = None,
     ):
         super().__init__()
@@ -978,6 +982,7 @@ class OnlineFeedWorker(QThread):
         self.search_sort = search_sort
         self.artist_id = artist_id
         self.artist_name = artist_name
+        self.artist_account = artist_account
         self.next_qs = next_qs
 
     def run(self):
@@ -989,6 +994,7 @@ class OnlineFeedWorker(QThread):
                 search_sort=self.search_sort,
                 artist_id=self.artist_id,
                 artist_name=self.artist_name,
+                artist_account=self.artist_account,
                 next_qs=self.next_qs,
             )
             self.finished_ok.emit(illusts, parsed_next)

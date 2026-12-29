@@ -162,6 +162,7 @@ class PixivProvider(BaseSourceProvider):
         search_sort: str = "date_desc",
         artist_id: Optional[int] = None,
         artist_name: str = "",
+        artist_account: str = "",
         next_qs: Optional[dict] = None,
     ) -> Tuple[List[dict], Optional[dict]]:
         items, cursor = self.client.fetch_online_feed(

@@ -1470,6 +1470,7 @@ class OnlineBrowserWidget(QWidget):
             ranking_mode=self.rank_combo.currentData() or "",
             artist_id=self.current_artist_id,
             artist_name=self.current_artist_name,
+            artist_account=self.current_artist_account,
             next_qs=cursor,
         )
         self._feed_worker = worker

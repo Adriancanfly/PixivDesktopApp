@@ -227,6 +227,7 @@ class BaseSourceProvider(ABC):
         search_sort: str = "date_desc",
         artist_id: Optional[int] = None,
         artist_name: str = "",
+        artist_account: str = "",
         next_qs: Optional[dict] = None,
     ) -> Tuple[List[dict], Optional[dict]]:
         raise NotImplementedError

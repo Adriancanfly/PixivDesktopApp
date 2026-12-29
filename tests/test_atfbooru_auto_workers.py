@@ -5,6 +5,7 @@ from workers import (
     AutoDownloadBookmarksWorker,
     AutoDownloadFollowingWorker,
     DownloadArtistAllWorker,
+    OnlineFeedWorker,
     _client_source,
     _download_illust,
     _fetch_auto_feed,
@@ -158,6 +159,15 @@ class _PixivLikeClient:
         return [], None
 
 
+class _OnlineFeedClient:
+    def __init__(self):
+        self.calls = []
+
+    def fetch_online_feed(self, **kwargs):
+        self.calls.append(kwargs)
+        return [], None
+
+
 class AutoWorkerHelperTests(unittest.TestCase):
     def test_client_source_prefers_provider_source(self):
         self.assertEqual(_client_source(_AutoApiClient()), "atfbooru")
@@ -198,6 +208,21 @@ class AutoWorkerHelperTests(unittest.TestCase):
             pixiv, 9, artist_name="P", artist_account="p"
         )
         self.assertEqual(items[0]["illust_id"], 3)
+
+    def test_online_feed_worker_forwards_artist_account(self):
+        client = _OnlineFeedClient()
+        worker = OnlineFeedWorker(
+            client=client,
+            mode="artist",
+            artist_id=7,
+            artist_name="Bob Artist",
+            artist_account="bob_artist",
+        )
+        worker.run()
+        self.assertEqual(client.calls[0]["mode"], "artist")
+        self.assertEqual(client.calls[0]["artist_id"], 7)
+        self.assertEqual(client.calls[0]["artist_name"], "Bob Artist")
+        self.assertEqual(client.calls[0]["artist_account"], "bob_artist")
 
 
 class AutoWorkerSourceIsolationTests(unittest.TestCase):
