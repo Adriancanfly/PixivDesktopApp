@@ -32,14 +32,11 @@ from updater import (
     UPDATES_DIR,
     apply_rollback_zip,
     download_github_release_asset,
-    extract_exe_from_zip,
     inspect_update_zip,
-    is_frozen_app,
     list_backups,
     list_github_releases,
     restart_app,
     rollback_from_backup,
-    stage_exe_update,
 )
 from version import APP_VERSION, UPDATE_GITHUB_REPO
 
@@ -122,19 +119,10 @@ class _ApplyRollbackZipThread(QThread):
                     progress_cb=lambda d, t: self.dl_progress.emit(d, t),
                 )
                 self.log_msg.emit("下载完成，开始备份当前版本并回退…")
-            if is_frozen_app():
-                exe_path = extract_exe_from_zip(target)
-                summary = stage_exe_update(exe_path, log_cb=self.log_msg.emit)
+            summary, _req_changed = apply_rollback_zip(target, log_cb=self.log_msg.emit)
+            if not summary.get("to_version"):
                 match = re.search(r"v?(\d+\.\d+(?:\.\d+)?)", self.asset_name or "")
                 summary["to_version"] = match.group(1) if match else ""
-                if self.zip_path is None:
-                    try:
-                        target.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                self.finished_ok.emit(summary)
-                return
-            summary, _req_changed = apply_rollback_zip(target, log_cb=self.log_msg.emit)
             self.finished_ok.emit(summary)
         except Exception as e:
             self.failed.emit(str(e))

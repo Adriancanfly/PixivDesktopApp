@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -5,12 +6,35 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import List, Optional, Tuple
+from urllib.parse import quote, unquote, urljoin, urlparse
+from urllib.request import getproxies
 
 import requests
+
+
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_WEB_BASE = "https://github.com"
+USER_AGENT = "PixivDesktopApp-Updater"
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+
+
+class _GitHubNotFoundError(RuntimeError):
+    pass
+
+
+class _GitHubRateLimitError(RuntimeError):
+    pass
+
+
+class _GitHubNetworkError(RuntimeError):
+    pass
 
 
 def is_frozen_app() -> bool:
@@ -88,42 +112,367 @@ def normalize_github_repo(repo_input: str) -> str:
     return s
 
 
-def check_github_update(
-    repo: str, current_version: str, proxy: str = "", timeout: int = 15
-) -> dict:
-    """Query GitHub Releases API for the latest release of owner/repo."""
-    clean_repo = normalize_github_repo(repo)
-    if "/" not in clean_repo:
-        raise ValueError("GitHub 仓库格式应为：用户名/仓库名（例如 yourname/PixivDesktopApp）")
+def _normalize_proxy(proxy: str) -> str:
+    value = (proxy or "").strip()
+    if value and "://" not in value:
+        value = "http://" + value
+    return value
 
-    api_url = f"https://api.github.com/repos/{clean_repo}/releases/latest"
-    proxies = {"http": proxy, "https": proxy} if proxy else None
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "PixivDesktopApp-Updater",
-    }
-    resp = requests.get(api_url, headers=headers, proxies=proxies, timeout=timeout)
-    if resp.status_code == 404:
-        raise RuntimeError(
-            f"未在 GitHub 仓库 {clean_repo} 找到已发布的 Release（请确认仓库名正确且已发布至少一个 Release）。"
+
+def _resolve_github_proxies(proxy: str = "") -> dict:
+    explicit = _normalize_proxy(proxy)
+    if explicit:
+        return {"http": explicit, "https": explicit}
+    try:
+        system = getproxies() or {}
+    except Exception:
+        system = {}
+    http_proxy = _normalize_proxy(system.get("http") or system.get("https") or "")
+    https_proxy = _normalize_proxy(system.get("https") or system.get("http") or "")
+    result = {}
+    if http_proxy:
+        result["http"] = http_proxy
+    if https_proxy:
+        result["https"] = https_proxy
+    return result
+
+
+def _new_github_session(proxy: str = "") -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+    proxies = _resolve_github_proxies(proxy)
+    if proxies:
+        session.proxies.update(proxies)
+    return session
+
+
+def _request_timeout(timeout) -> Tuple[float, float]:
+    if isinstance(timeout, tuple):
+        return timeout
+    try:
+        read_timeout = max(1.0, float(timeout))
+    except (TypeError, ValueError):
+        read_timeout = 15.0
+    return (min(10.0, read_timeout), read_timeout)
+
+
+def _retry_after_seconds(resp) -> Optional[float]:
+    headers = getattr(resp, "headers", None) or {}
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        return max(0.0, min(float(raw), 5.0))
+    except (TypeError, ValueError):
+        return None
+
+
+def _response_text(resp, encoding: str = "utf-8") -> str:
+    content = getattr(resp, "content", None)
+    if isinstance(content, (bytes, bytearray)) and content:
+        return bytes(content).decode(encoding, errors="replace")
+    return getattr(resp, "text", "") or ""
+
+
+def _response_excerpt(resp, limit: int = 240) -> str:
+    text = _response_text(resp)
+    return " ".join(text.split())[:limit]
+
+
+def _friendly_request_error(exc: Exception) -> str:
+    detail = " ".join(str(exc).split())
+    if len(detail) > 180:
+        detail = detail[:177] + "..."
+    suffix = f"（{detail}）" if detail else ""
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return f"无法通过代理连接 GitHub，请检查代理地址、端口和代理服务是否正常{suffix}"
+    if isinstance(exc, requests.exceptions.SSLError):
+        return f"连接 GitHub 的 HTTPS 校验失败，请检查系统时间、证书或代理设置{suffix}"
+    if isinstance(exc, requests.exceptions.Timeout):
+        return f"连接 GitHub 超时，请检查网络或代理后重试{suffix}"
+    if isinstance(exc, (requests.exceptions.InvalidURL, requests.exceptions.MissingSchema)):
+        return f"网络请求地址或代理格式无效{suffix}"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return f"连接 GitHub 失败，请检查网络或代理设置{suffix}"
+    return f"访问 GitHub 失败{suffix}"
+
+
+def _close_response(resp):
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _request_with_retry(
+    session,
+    url: str,
+    *,
+    headers: Optional[dict] = None,
+    timeout=15,
+    stream: bool = False,
+    max_attempts: int = 3,
+):
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            resp = session.get(
+                url,
+                headers=headers,
+                timeout=_request_timeout(timeout),
+                stream=stream,
+                allow_redirects=True,
+            )
+        except requests.exceptions.RequestException as exc:
+            if attempt + 1 >= attempts:
+                raise _GitHubNetworkError(_friendly_request_error(exc)) from exc
+            time.sleep(0.5 * (2 ** attempt))
+            continue
+
+        if resp.status_code in _RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+            delay = _retry_after_seconds(resp)
+            if delay is None:
+                delay = 0.5 * (2 ** attempt)
+            _close_response(resp)
+            time.sleep(min(delay, 5.0))
+            continue
+        return resp
+    raise _GitHubNetworkError("连接 GitHub 失败，请稍后重试。")
+
+
+def _local_name(tag: str) -> str:
+    return (tag or "").rsplit("}", 1)[-1]
+
+
+def _html_to_text(raw_html: str) -> str:
+    text = raw_html or ""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", "", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    for level in range(1, 5):
+        text = re.sub(rf"(?i)<h{level}[^>]*>", f"\n{'#' * level} ", text)
+        text = re.sub(rf"(?i)</h{level}\s*>", "\n", text)
+    text = re.sub(r"(?i)<li[^>]*>", "• ", text)
+    text = re.sub(r"(?i)</(p|div|li|tr)\s*>", "\n", text)
+    text = re.sub(r"(?s)<[^>]+>", "", text)
+    text = html.unescape(text).replace("\r\n", "\n").replace("\r", "\n")
+    lines: List[str] = []
+    previous_blank = False
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            if lines and not previous_blank:
+                lines.append("")
+            previous_blank = True
+            continue
+        lines.append(line)
+        previous_blank = False
+    return "\n".join(lines).strip()
+
+
+def _extract_tag_from_url(url: str) -> str:
+    match = re.search(r"/releases/tag/([^/?#]+)", url or "")
+    return unquote(match.group(1)) if match else ""
+
+
+def _parse_atom_releases(xml_text: str) -> List[dict]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise RuntimeError("GitHub Releases 订阅源解析失败。") from exc
+
+    entries: List[dict] = []
+    for node in root.iter():
+        if _local_name(node.tag) != "entry":
+            continue
+        title = ""
+        updated = ""
+        link = ""
+        content_html = ""
+        for child in node:
+            name = _local_name(child.tag)
+            if name == "title":
+                title = "".join(child.itertext()).strip()
+            elif name == "updated":
+                updated = (child.text or "").strip()
+            elif name == "link":
+                href = child.attrib.get("href", "")
+                rel = child.attrib.get("rel", "alternate")
+                if href and (rel in ("alternate", "") or not link):
+                    link = href
+            elif name == "content":
+                content_html = child.text or ""
+        tag_name = _extract_tag_from_url(link)
+        if not tag_name or not re.match(r"^[vV]?\d", tag_name):
+            continue
+        entries.append(
+            {
+                "tag_name": tag_name,
+                "release_name": title or tag_name,
+                "notes": _html_to_text(content_html),
+                "html_url": link or f"{GITHUB_WEB_BASE}/releases/tag/{quote(tag_name, safe='')}",
+                "updated": updated,
+                "published_at": updated[:10],
+            }
         )
-    if not resp.ok:
-        raise RuntimeError(f"GitHub API 请求失败 (HTTP {resp.status_code})：{resp.text[:240]}")
+    return entries
 
-    data = resp.json()
+
+class _AnchorHrefParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hrefs: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if (tag or "").lower() != "a":
+            return
+        for name, value in attrs:
+            if (name or "").lower() == "href" and value:
+                self.hrefs.append(value)
+                break
+
+
+def _parse_release_assets(html_text: str, clean_repo: str, tag: str) -> Tuple[str, str]:
+    parser = _AnchorHrefParser()
+    try:
+        parser.feed(html_text or "")
+    except Exception:
+        return "", ""
+    repo_prefix = f"/{clean_repo.strip('/').lower()}/releases/download/"
+    for raw_href in parser.hrefs:
+        href = html.unescape(raw_href or "").strip()
+        if not href:
+            continue
+        absolute = urljoin(GITHUB_WEB_BASE + "/", href).split("#", 1)[0]
+        path = urlparse(absolute).path
+        path_lower = path.lower()
+        if not path_lower.startswith(repo_prefix):
+            continue
+        asset_name = unquote(path.rsplit("/", 1)[-1])
+        if asset_name.lower().endswith(".zip"):
+            return absolute, asset_name
+    return "", ""
+
+
+def _codeload_zip_url(clean_repo: str, tag_name: str) -> str:
+    return f"{GITHUB_WEB_BASE}/{clean_repo}/archive/refs/tags/{quote(tag_name, safe='')}.zip"
+
+
+def _fetch_atom_releases(session, clean_repo: str, timeout=15) -> List[dict]:
+    url = f"{GITHUB_WEB_BASE}/{clean_repo}/releases.atom"
+    resp = _request_with_retry(
+        session,
+        url,
+        headers={"Accept": "application/atom+xml, application/xml;q=0.9, */*;q=0.8"},
+        timeout=timeout,
+    )
+    try:
+        if resp.status_code == 404:
+            raise _GitHubNotFoundError("GitHub Releases 订阅源不存在 (HTTP 404)")
+        if not resp.ok:
+            raise RuntimeError(
+                f"GitHub Releases 订阅源请求失败 (HTTP {resp.status_code})：{_response_excerpt(resp)}"
+            )
+        return _parse_atom_releases(_response_text(resp))
+    finally:
+        _close_response(resp)
+
+
+def _fetch_latest_web_tag(session, clean_repo: str, timeout=15) -> str:
+    url = f"{GITHUB_WEB_BASE}/{clean_repo}/releases/latest"
+    try:
+        resp = _request_with_retry(
+            session,
+            url,
+            headers={"Accept": "text/html,application/xhtml+xml"},
+            timeout=timeout,
+            stream=True,
+        )
+    except _GitHubNetworkError:
+        return ""
+    try:
+        if resp.status_code == 404 or not resp.ok:
+            return ""
+        final_url = getattr(resp, "url", "") or url
+        return _extract_tag_from_url(final_url)
+    finally:
+        _close_response(resp)
+
+
+def _fetch_release_assets(session, clean_repo: str, tag: str, timeout=15) -> Tuple[str, str]:
+    url = (
+        f"{GITHUB_WEB_BASE}/{clean_repo}/releases/expanded_assets/"
+        f"{quote(tag, safe='')}"
+    )
+    resp = _request_with_retry(
+        session,
+        url,
+        headers={"Accept": "text/html,application/xhtml+xml"},
+        timeout=timeout,
+    )
+    try:
+        if resp.status_code == 404:
+            return "", ""
+        if not resp.ok:
+            raise RuntimeError(
+                f"GitHub Release 资源列表请求失败 (HTTP {resp.status_code})：{_response_excerpt(resp)}"
+            )
+        return _parse_release_assets(_response_text(resp), clean_repo, tag)
+    finally:
+        _close_response(resp)
+
+
+def _api_get_json(session, url: str, timeout=15):
+    resp = _request_with_retry(
+        session,
+        url,
+        headers={"Accept": "application/vnd.github+json"},
+        timeout=timeout,
+    )
+    try:
+        if resp.status_code == 404:
+            raise _GitHubNotFoundError("GitHub API 返回 404")
+        if resp.status_code in (403, 429):
+            excerpt = _response_excerpt(resp)
+            headers = getattr(resp, "headers", None) or {}
+            remaining = headers.get("X-RateLimit-Remaining")
+            if str(remaining) == "0" or "rate limit" in excerpt.lower():
+                raise _GitHubRateLimitError(
+                    f"GitHub API 匿名请求已达到限流上限 (HTTP {resp.status_code})"
+                )
+            raise RuntimeError(
+                f"GitHub API 请求失败 (HTTP {resp.status_code})：{excerpt}"
+            )
+        if not resp.ok:
+            raise RuntimeError(
+                f"GitHub API 请求失败 (HTTP {resp.status_code})：{_response_excerpt(resp)}"
+            )
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise RuntimeError("GitHub API 返回了无法解析的数据。") from exc
+    finally:
+        _close_response(resp)
+
+
+def _check_github_update_api(
+    clean_repo: str, current_version: str, session, timeout=15
+) -> dict:
+    data = _api_get_json(
+        session, f"{GITHUB_API_BASE}/repos/{clean_repo}/releases/latest", timeout
+    )
     tag_name = (data.get("tag_name") or "").strip()
+    if not tag_name:
+        raise RuntimeError("GitHub Release 缺少版本号。")
     release_name = (data.get("name") or tag_name).strip()
     notes = (data.get("body") or "").strip()
-    html_url = data.get("html_url") or f"https://github.com/{clean_repo}/releases"
+    html_url = data.get("html_url") or f"{GITHUB_WEB_BASE}/{clean_repo}/releases"
 
-    # Source installs update from the source .zip; the packaged .exe updates
-    # itself from the Windows executable asset.
-    download_url = ""
-    asset_name = ""
     download_url, asset_name = _pick_release_asset(data.get("assets"))
-    if not download_url and not is_frozen_app() and data.get("zipball_url"):
-        download_url = data["zipball_url"]
-        asset_name = f"{clean_repo.replace('/', '_')}_{tag_name or 'latest'}.zip"
+    if not download_url and not is_frozen_app():
+        download_url = _codeload_zip_url(clean_repo, tag_name)
+        asset_name = f"{clean_repo.replace('/', '_')}_{tag_name}.zip"
 
     return {
         "repo": clean_repo,
@@ -136,7 +485,99 @@ def check_github_update(
         "html_url": html_url,
         "download_url": download_url,
         "asset_name": asset_name,
+        "source": "api",
     }
+
+
+def _check_github_update_web(
+    clean_repo: str, current_version: str, session, timeout=15
+) -> dict:
+    entries = _fetch_atom_releases(session, clean_repo, timeout=timeout)
+    if not entries:
+        raise _GitHubNotFoundError("GitHub Releases 订阅源中没有可用版本")
+
+    tag_name = _fetch_latest_web_tag(session, clean_repo, timeout=timeout)
+    if not tag_name:
+        stable_entries = [
+            entry for entry in entries if _split_version(entry["tag_name"])[1]
+        ]
+        if not stable_entries:
+            raise _GitHubNotFoundError("没有找到稳定版本 Release")
+        tag_name = max(
+            stable_entries, key=lambda entry: _split_version(entry["tag_name"])
+        )["tag_name"]
+
+    entry = next(
+        (
+            item
+            for item in entries
+            if item["tag_name"].lower() == tag_name.lower()
+        ),
+        None,
+    )
+    download_url, asset_name = _fetch_release_assets(
+        session, clean_repo, tag_name, timeout=timeout
+    )
+    if not download_url and not is_frozen_app():
+        download_url = _codeload_zip_url(clean_repo, tag_name)
+        asset_name = f"{clean_repo.replace('/', '_')}_{tag_name}.zip"
+
+    return {
+        "repo": clean_repo,
+        "has_update": is_newer_version(tag_name, current_version),
+        "current_version": current_version,
+        "latest_version": tag_name.lstrip("vV") or tag_name,
+        "tag_name": tag_name,
+        "release_name": (entry or {}).get("release_name") or tag_name,
+        "notes": (entry or {}).get("notes") or "",
+        "html_url": (
+            (entry or {}).get("html_url")
+            or f"{GITHUB_WEB_BASE}/{clean_repo}/releases/tag/{quote(tag_name, safe='')}"
+        ),
+        "download_url": download_url,
+        "asset_name": asset_name,
+        "source": "web",
+    }
+
+
+def _raise_lookup_failure(clean_repo: str, api_exc, web_exc, list_mode: bool):
+    if list_mode:
+        not_found = (
+            f"未在 GitHub 仓库 {clean_repo} 找到任何 Release（请确认仓库名正确且已发布过版本）。"
+        )
+    else:
+        not_found = (
+            f"未在 GitHub 仓库 {clean_repo} 找到已发布的 Release"
+            "（请确认仓库名正确且已发布至少一个 Release）。"
+        )
+    if isinstance(api_exc, _GitHubNotFoundError) and isinstance(web_exc, _GitHubNotFoundError):
+        raise RuntimeError(not_found) from web_exc
+    if isinstance(web_exc, _GitHubNotFoundError):
+        raise RuntimeError(not_found) from web_exc
+    message = str(web_exc) or "访问 GitHub 失败。"
+    if isinstance(api_exc, _GitHubRateLimitError) and "限流" not in message:
+        message += "（GitHub API 匿名额度已用尽，回退通道也未能完成请求）"
+    raise RuntimeError(message) from web_exc
+
+
+def check_github_update(
+    repo: str, current_version: str, proxy: str = "", timeout: int = 15
+) -> dict:
+    """Query the latest GitHub Release, falling back to github.com when API is limited."""
+    clean_repo = normalize_github_repo(repo)
+    if "/" not in clean_repo:
+        raise ValueError("GitHub 仓库格式应为：用户名/仓库名（例如 yourname/PixivDesktopApp）")
+
+    with _new_github_session(proxy) as session:
+        try:
+            return _check_github_update_api(clean_repo, current_version, session, timeout=timeout)
+        except Exception as api_exc:
+            try:
+                return _check_github_update_web(
+                    clean_repo, current_version, session, timeout=timeout
+                )
+            except Exception as web_exc:
+                _raise_lookup_failure(clean_repo, api_exc, web_exc, list_mode=False)
 
 
 def _pick_release_asset(assets) -> Tuple[str, str]:
@@ -159,25 +600,93 @@ def download_github_release_asset(
     UPDATES_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r'[<>:"/\\|?*]', "_", asset_name or "update.bin")
     dest = UPDATES_DIR / safe_name
+    part_path = dest.with_name(dest.name + ".part")
+    attempts = 3
 
-    proxies = {"http": proxy, "https": proxy} if proxy else None
-    headers = {"User-Agent": "PixivDesktopApp-Updater"}
+    def cleanup_part():
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
-    with requests.get(
-        download_url, headers=headers, proxies=proxies, stream=True, timeout=timeout
-    ) as resp:
-        resp.raise_for_status()
-        total = int(resp.headers.get("content-length", 0) or 0)
-        done = 0
-        with open(dest, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
+    with _new_github_session(proxy) as session:
+        for attempt in range(attempts):
+            resp = None
+            try:
+                resp = session.get(
+                    download_url,
+                    headers={"Accept": "application/octet-stream, */*"},
+                    stream=True,
+                    timeout=_request_timeout(timeout),
+                    allow_redirects=True,
+                )
+                status = resp.status_code
+                if status in _RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+                    delay = _retry_after_seconds(resp)
+                    if delay is None:
+                        delay = 0.5 * (2 ** attempt)
+                    _close_response(resp)
+                    resp = None
+                    if progress_cb:
+                        progress_cb(0, 0)
+                    time.sleep(min(delay, 5.0))
                     continue
-                f.write(chunk)
-                done += len(chunk)
+                if status == 404:
+                    raise RuntimeError("下载更新包失败：文件不存在或已被删除 (HTTP 404)。")
+                if status in (403, 429):
+                    excerpt = _response_excerpt(resp)
+                    suffix = f"：{excerpt}" if excerpt else ""
+                    raise RuntimeError(
+                        f"下载更新包失败：GitHub 请求被限流 (HTTP {status})，"
+                        f"请稍后重试或检查代理设置{suffix}"
+                    )
+                if not resp.ok:
+                    raise RuntimeError(
+                        f"下载更新包失败 (HTTP {status})：{_response_excerpt(resp)}"
+                    )
+
+                headers = getattr(resp, "headers", None) or {}
+                total = int(headers.get("content-length", 0) or 0)
+                done = 0
+                with open(part_path, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        done += len(chunk)
+                        if progress_cb:
+                            progress_cb(done, total)
+                encoding = str(headers.get("Content-Encoding") or "").lower()
+                if total and encoding in ("", "identity") and done < total:
+                    raise requests.exceptions.ChunkedEncodingError(
+                        f"下载不完整（{done}/{total} 字节）"
+                    )
+                try:
+                    os.replace(part_path, dest)
+                except OSError as exc:
+                    raise RuntimeError(f"保存更新包失败：{exc}") from exc
+                return dest
+            except RuntimeError:
+                cleanup_part()
+                raise
+            except requests.exceptions.RequestException as exc:
+                cleanup_part()
+                if attempt + 1 >= attempts:
+                    raise _GitHubNetworkError(
+                        "下载更新包失败：" + _friendly_request_error(exc)
+                    ) from exc
                 if progress_cb:
-                    progress_cb(done, total)
-    return dest
+                    progress_cb(0, 0)
+                time.sleep(0.6 * (2 ** attempt))
+            except OSError as exc:
+                cleanup_part()
+                raise RuntimeError(f"保存更新包失败：{exc}") from exc
+            finally:
+                if resp is not None:
+                    _close_response(resp)
+
+    cleanup_part()
+    raise _GitHubNetworkError("下载更新包失败：重试多次后仍未完成，请检查网络或代理设置。")
 
 
 def download_github_release_zip(
@@ -328,6 +837,55 @@ def _read_version_file() -> str:
     return ""
 
 
+def _zip_has_runtime_payload(zip_path: Path) -> bool:
+    """Return True when the zip contains a packaged exe or PyInstaller runtime."""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        prefix = _detect_strip_prefix(zf)
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            raw_name = info.filename.replace("\\", "/")
+            rel = raw_name[len(prefix):] if (prefix and raw_name.startswith(prefix)) else raw_name
+            rel = rel.lstrip("/")
+            if not rel:
+                continue
+            rel_path = Path(rel)
+            if rel_path.suffix.lower() == ".exe":
+                return True
+            if rel_path.parts and rel_path.parts[0].lower() == "_internal":
+                return True
+    return False
+
+
+def _read_zip_version(zip_path: Path) -> Optional[str]:
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        return _read_version_from_zip(zf, _detect_strip_prefix(zf))
+
+
+def _archive_applied_zip(zip_path: Path, timestamp: str):
+    try:
+        if zip_path.resolve().parent == UPDATES_DIR.resolve():
+            applied_dir = BACKUPS_DIR / "applied_zips"
+            applied_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(zip_path), str(applied_dir / f"{timestamp}_{zip_path.name}"))
+    except Exception:
+        pass
+
+
+def _write_zip_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest: Path):
+    temp_path = dest.with_name(dest.name + ".pixiv_tmp")
+    try:
+        with zf.open(info, "r") as src, open(temp_path, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        os.replace(temp_path, dest)
+    finally:
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except OSError:
+            pass
+
+
 def _write_manifest(backup_dir: Path, payload: dict):
     try:
         backup_dir.mkdir(parents=True, exist_ok=True)
@@ -336,6 +894,96 @@ def _write_manifest(backup_dir: Path, payload: dict):
         )
     except OSError:
         pass
+
+
+def _is_runtime_rel_path(rel_path: Path) -> bool:
+    if not rel_path.parts:
+        return False
+    if rel_path.parts[0].lower() == "_internal":
+        return True
+    return len(rel_path.parts) == 1 and rel_path.suffix.lower() == ".exe"
+
+
+def _atomic_copy_file(src: Path, dest: Path):
+    temp_path = dest.with_name(dest.name + ".pixiv_tmp")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, temp_path)
+        os.replace(temp_path, dest)
+    finally:
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except OSError:
+            pass
+
+
+def _runtime_exe_path() -> Path:
+    if is_frozen_app():
+        return Path(sys.executable).resolve()
+    return (APP_DIR / "PixivDesktopApp.exe").resolve()
+
+
+def _copy_runtime_snapshot(dest_dir: Path) -> List[str]:
+    """Copy the current packaged exe and _internal folder into a backup directory."""
+    dest_dir = Path(dest_dir)
+    backed_up: List[str] = []
+    exe_path = _runtime_exe_path()
+    if exe_path.is_file():
+        target = dest_dir / exe_path.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(exe_path, target)
+        backed_up.append(exe_path.name)
+    internal = APP_DIR / "_internal"
+    if internal.is_dir():
+        target_internal = dest_dir / "_internal"
+        if target_internal.exists():
+            shutil.rmtree(target_internal, ignore_errors=True)
+        shutil.copytree(internal, target_internal)
+        for file in sorted(target_internal.rglob("*")):
+            if file.is_file():
+                backed_up.append(file.relative_to(dest_dir).as_posix())
+    return backed_up
+
+
+def _backup_runtime_file_count(backup_dir: Path) -> int:
+    count = 0
+    if any(p.is_file() for p in backup_dir.glob("*.exe")):
+        count += 1
+    internal = backup_dir / "_internal"
+    if internal.is_dir():
+        count += sum(1 for p in internal.rglob("*") if p.is_file())
+    return count
+
+
+def _stage_runtime_from_backup(backup_dir: Path, log_cb=None):
+    """Stage an older exe + _internal from a backup for replacement after exit."""
+    if not is_frozen_app():
+        return None
+    exe_name = Path(sys.executable).name
+    source_exe: Optional[Path] = None
+    for candidate in sorted(backup_dir.glob("*.exe")):
+        if not candidate.is_file():
+            continue
+        if candidate.name.lower() == exe_name.lower():
+            source_exe = candidate
+            break
+        if source_exe is None:
+            source_exe = candidate
+    if source_exe is None:
+        raise RuntimeError("备份中没有可执行文件，无法安全替换打包版程序。")
+
+    stage_dir = UPDATES_DIR / "pending_app"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_exe = stage_dir / exe_name
+    shutil.copy2(source_exe, staged_exe)
+    source_internal = backup_dir / "_internal"
+    if source_internal.is_dir():
+        shutil.copytree(source_internal, stage_dir / "_internal")
+    stage_exe_update(staged_exe, log_cb=log_cb)
+    return staged_exe
 
 
 def apply_update_zip(
@@ -354,6 +1002,14 @@ def apply_update_zip(
     if not zip_path.exists():
         raise FileNotFoundError(f"找不到更新包：{zip_path}")
 
+    frozen = is_frozen_app()
+    has_runtime_payload = _zip_has_runtime_payload(zip_path)
+    if frozen and not has_runtime_payload:
+        raise RuntimeError(
+            "当前是打包版程序，所选压缩包不包含可执行文件（PixivDesktopApp.exe），无法安装。"
+            "请下载 Releases 中完整的更新包。"
+        )
+
     req_before = (APP_DIR / "requirements.txt").read_bytes() if (APP_DIR / "requirements.txt").exists() else b""
     from_version = _read_version_file()
 
@@ -368,11 +1024,23 @@ def apply_update_zip(
     updated_files: List[str] = []
     created_files: List[str] = []
     skipped_files: List[str] = []
+    runtime_backup: List[str] = []
+    source_updated_count = 0
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         prefix = _detect_strip_prefix(zf)
         new_version = _read_version_from_zip(zf, prefix)
         log(f"解析更新包：{zip_path.name}（目标版本：{new_version or '增量补丁'}）")
+
+        if frozen:
+            log("检测到打包版运行文件，将采用退出后替换方式，不直接覆盖正在运行的程序。")
+            log("正在从更新包提取新版本程序文件…")
+            exe_path = extract_exe_from_zip(zip_path)
+            log("正在备份当前程序与运行库…")
+            runtime_backup = _copy_runtime_snapshot(backup_dir)
+            updated_files.extend(runtime_backup)
+            log("正在准备延迟替换脚本（退出后自动替换并重启）…")
+            stage_exe_update(exe_path, log_cb=log_cb)
 
         for info in zf.infolist():
             if info.is_dir():
@@ -390,15 +1058,12 @@ def apply_update_zip(
             if ".." in rel_path.parts or rel_path.is_absolute():
                 skipped_files.append(rel)
                 continue
-            if (
-                rel_path.parts[0] in PROTECTED_TOP_DIRS
-                or rel_path.suffix.lower() in PROTECTED_EXTS
-                or (
-                    not is_frozen_app()
-                    and (rel_path.suffix.lower() == ".exe" or rel_path.parts[0] == "_internal")
-                )
-            ):
+            if rel_path.parts[0] in PROTECTED_TOP_DIRS or rel_path.suffix.lower() in PROTECTED_EXTS:
                 skipped_files.append(rel)
+                continue
+            if _is_runtime_rel_path(rel_path) or (not frozen and rel_path.suffix.lower() == ".exe"):
+                if not frozen:
+                    skipped_files.append(rel)
                 continue
 
             dest = (APP_DIR / rel_path).resolve()
@@ -414,20 +1079,30 @@ def apply_update_zip(
                 shutil.copy2(dest, bkp)
 
             dest.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, open(dest, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+            _write_zip_member(zf, info, dest)
             if existed:
-                updated_files.append(rel)
+                updated_files.append(rel_path.as_posix())
+                source_updated_count += 1
             else:
-                created_files.append(rel)
+                created_files.append(rel_path.as_posix())
+                source_updated_count += 1
 
-    log(f"已更新 {len(updated_files)} 个文件，跳过受保护文件 {len(skipped_files)} 个。")
+    if frozen:
+        log(
+            f"已备份 {len(runtime_backup)} 个当前程序/运行库文件，"
+            f"更新 {source_updated_count} 个源文件，跳过受保护文件 {len(skipped_files)} 个。"
+        )
+        log("新版本程序文件已就绪，重启后自动替换正在运行的程序与 _internal 运行库。")
+    else:
+        log(f"已更新 {len(updated_files)} 个文件，跳过受保护文件 {len(skipped_files)} 个。")
     log(f"原文件已备份至：{backup_dir}")
 
     req_after = (APP_DIR / "requirements.txt").read_bytes() if (APP_DIR / "requirements.txt").exists() else b""
     req_changed = req_after != req_before and bool(req_after)
 
-    if req_changed:
+    if req_changed and frozen:
+        log("检测到 requirements.txt 有变化；打包版依赖随 _internal 一起替换，无需单独安装。")
+    elif req_changed:
         log("检测到 requirements.txt 有变化，正在同步依赖…")
         try:
             subprocess.run(
@@ -454,35 +1129,130 @@ def apply_update_zip(
             "created_files": created_files,
             "skipped_files": skipped_files,
             "requirements_changed": req_changed,
+            "method": "exe_replace" if frozen else "direct",
+            "runtime_backup": bool(frozen and runtime_backup),
         },
     )
 
-    # Archive applied zip from updates/ folder so it won't re-appear as pending
-    try:
-        if zip_path.resolve().parent == UPDATES_DIR.resolve():
-            applied_dir = BACKUPS_DIR / "applied_zips"
-            applied_dir.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(zip_path), str(applied_dir / f"{timestamp}_{zip_path.name}"))
-    except Exception:
-        pass
+    _archive_applied_zip(zip_path, timestamp)
 
-    return (
-        {
-            "updated_count": len(updated_files),
-            "created_count": len(created_files),
-            "skipped_count": len(skipped_files),
-            "backup_dir": str(backup_dir),
-            "new_version": new_version,
-            "from_version": from_version,
-            "to_version": to_version,
-        },
-        req_changed,
-    )
+    summary = {
+        "updated_count": len(updated_files),
+        "created_count": len(created_files),
+        "skipped_count": len(skipped_files),
+        "backup_dir": str(backup_dir),
+        "new_version": new_version,
+        "from_version": from_version,
+        "to_version": to_version,
+        "method": "exe_replace" if frozen else "direct",
+    }
+    if frozen:
+        summary["updated_count"] = source_updated_count + 1
+        summary["pending_exe"] = str(Path(sys.executable).resolve())
+    return summary, (req_changed and not frozen)
 
 
 # =============================================================================
 # Version rollback
 # =============================================================================
+
+def _list_github_releases_api(
+    clean_repo: str,
+    current_version: str,
+    session,
+    *,
+    timeout: int = 15,
+    per_page: int = 50,
+    max_items: int = 30,
+) -> List[dict]:
+    data = _api_get_json(
+        session,
+        f"{GITHUB_API_BASE}/repos/{clean_repo}/releases?per_page={int(per_page)}",
+        timeout=timeout,
+    )
+    releases: List[dict] = []
+    for item in data or []:
+        if item.get("draft"):
+            continue
+        tag_name = (item.get("tag_name") or "").strip()
+        if not tag_name or not re.match(r"^[vV]?\d", tag_name):
+            continue
+        if not is_newer_version(current_version, tag_name):
+            continue
+
+        download_url, asset_name = _pick_release_asset(item.get("assets"))
+        has_asset = bool(download_url)
+        if not download_url and not is_frozen_app():
+            download_url = _codeload_zip_url(clean_repo, tag_name)
+            asset_name = f"{clean_repo.replace('/', '_')}_{tag_name}.zip"
+
+        releases.append(
+            {
+                "repo": clean_repo,
+                "tag_name": tag_name,
+                "version": tag_name.lstrip("vV") or tag_name,
+                "release_name": (item.get("name") or tag_name).strip(),
+                "notes": (item.get("body") or "").strip(),
+                "html_url": item.get("html_url") or f"{GITHUB_WEB_BASE}/{clean_repo}/releases",
+                "published_at": (item.get("published_at") or "")[:10],
+                "prerelease": bool(item.get("prerelease")),
+                "download_url": download_url,
+                "asset_name": asset_name,
+                "has_asset": has_asset,
+            }
+        )
+        if len(releases) >= max_items:
+            break
+
+    releases.sort(key=lambda r: _split_version(r["tag_name"]), reverse=True)
+    return releases
+
+
+def _list_github_releases_web(
+    clean_repo: str,
+    current_version: str,
+    session,
+    *,
+    timeout: int = 15,
+    max_items: int = 30,
+) -> List[dict]:
+    entries = _fetch_atom_releases(session, clean_repo, timeout=timeout)
+    candidates = [
+        entry
+        for entry in entries
+        if re.match(r"^[vV]?\d", entry["tag_name"])
+        and is_newer_version(current_version, entry["tag_name"])
+    ]
+    candidates.sort(key=lambda entry: _split_version(entry["tag_name"]), reverse=True)
+
+    releases: List[dict] = []
+    for entry in candidates[:max_items]:
+        tag_name = entry["tag_name"]
+        download_url, asset_name = _fetch_release_assets(
+            session, clean_repo, tag_name, timeout=timeout
+        )
+        has_asset = bool(download_url)
+        if not download_url and not is_frozen_app():
+            download_url = _codeload_zip_url(clean_repo, tag_name)
+            asset_name = f"{clean_repo.replace('/', '_')}_{tag_name}.zip"
+        releases.append(
+            {
+                "repo": clean_repo,
+                "tag_name": tag_name,
+                "version": tag_name.lstrip("vV") or tag_name,
+                "release_name": entry.get("release_name") or tag_name,
+                "notes": entry.get("notes") or "",
+                "html_url": entry.get("html_url")
+                or f"{GITHUB_WEB_BASE}/{clean_repo}/releases/tag/{quote(tag_name, safe='')}",
+                "published_at": entry.get("published_at") or "",
+                "prerelease": not _split_version(tag_name)[1],
+                "download_url": download_url,
+                "asset_name": asset_name,
+                "has_asset": has_asset,
+            }
+        )
+    return releases
+
 
 def list_github_releases(
     repo: str,
@@ -497,58 +1267,28 @@ def list_github_releases(
     if "/" not in clean_repo:
         raise ValueError("GitHub 仓库格式应为：用户名/仓库名（例如 yourname/PixivDesktopApp）")
 
-    api_url = f"https://api.github.com/repos/{clean_repo}/releases?per_page={int(per_page)}"
-    proxies = {"http": proxy, "https": proxy} if proxy else None
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "PixivDesktopApp-Updater",
-    }
-    resp = requests.get(api_url, headers=headers, proxies=proxies, timeout=timeout)
-    if resp.status_code == 404:
-        raise RuntimeError(
-            f"未在 GitHub 仓库 {clean_repo} 找到任何 Release（请确认仓库名正确且已发布过版本）。"
-        )
-    if not resp.ok:
-        raise RuntimeError(f"GitHub API 请求失败 (HTTP {resp.status_code})：{resp.text[:240]}")
-
-    releases: List[dict] = []
-    for item in resp.json() or []:
-        if item.get("draft"):
-            continue
-        tag_name = (item.get("tag_name") or "").strip()
-        if not tag_name or not re.match(r"^[vV]?\d", tag_name):
-            continue
-        if not is_newer_version(current_version, tag_name):
-            continue
-
-        download_url = ""
-        asset_name = ""
-        download_url, asset_name = _pick_release_asset(item.get("assets"))
-        has_asset = bool(download_url)
-        if not download_url and not is_frozen_app() and item.get("zipball_url"):
-            download_url = item["zipball_url"]
-            asset_name = f"{clean_repo.replace('/', '_')}_{tag_name}.zip"
-
-        releases.append(
-            {
-                "repo": clean_repo,
-                "tag_name": tag_name,
-                "version": tag_name.lstrip("vV") or tag_name,
-                "release_name": (item.get("name") or tag_name).strip(),
-                "notes": (item.get("body") or "").strip(),
-                "html_url": item.get("html_url") or f"https://github.com/{clean_repo}/releases",
-                "published_at": (item.get("published_at") or "")[:10],
-                "prerelease": bool(item.get("prerelease")),
-                "download_url": download_url,
-                "asset_name": asset_name,
-                "has_asset": has_asset,
-            }
-        )
-        if len(releases) >= max_items:
-            break
-
-    releases.sort(key=lambda r: _split_version(r["tag_name"]), reverse=True)
-    return releases
+    with _new_github_session(proxy) as session:
+        try:
+            return _list_github_releases_api(
+                clean_repo,
+                current_version,
+                session,
+                timeout=timeout,
+                per_page=per_page,
+                max_items=max_items,
+            )
+        except Exception as api_exc:
+            try:
+                return _list_github_releases_web(
+                    clean_repo,
+                    current_version,
+                    session,
+                    timeout=timeout,
+                    max_items=max_items,
+                )
+            except Exception as web_exc:
+                _raise_lookup_failure(clean_repo, api_exc, web_exc, list_mode=True)
+                return []
 
 
 def _backup_dirs() -> List[Path]:
@@ -707,17 +1447,41 @@ def rollback_from_backup(backup_dir: Path, log_cb=None) -> dict:
     restored = 0
     deleted = 0
     errors: List[str] = []
+    runtime_staged = False
+    runtime_restore_count = 0
 
     label = f"备份 {backup_dir.name}"
     if info.get("to_version"):
         label += f"（回退至 v{info['to_version']}）"
     log(f"开始回退：{label}")
 
+    backup_has_runtime = (
+        (backup_dir / "_internal").is_dir()
+        or any(p.is_file() for p in backup_dir.glob("*.exe"))
+    )
+    if backup_has_runtime:
+        if is_frozen_app():
+            log("检测到备份包含打包版程序文件，将采用退出后替换方式还原。")
+            try:
+                pre_runtime = _copy_runtime_snapshot(pre_dir)
+                pre_updated.extend(pre_runtime)
+                _stage_runtime_from_backup(backup_dir, log_cb=log)
+                runtime_staged = True
+                runtime_restore_count = _backup_runtime_file_count(backup_dir)
+            except Exception as e:
+                errors.append(f"打包版程序还原准备失败：{e}")
+        else:
+            log("当前为源码模式，忽略备份中的打包版程序文件。")
+
     # 1) Restore files that existed before the update / rollback.
     for rel in info.get("updated_files") or []:
         rel_path = _safe_relative_path(rel)
         if rel_path is None:
             errors.append(f"跳过不安全的路径：{rel}")
+            continue
+        if _is_runtime_rel_path(rel_path):
+            if not backup_has_runtime:
+                log(f"备份中缺少文件，跳过：{rel}")
             continue
         src = backup_dir / rel_path
         if not src.is_file():
@@ -735,8 +1499,7 @@ def rollback_from_backup(backup_dir: Path, log_cb=None) -> dict:
                 pre_updated.append(rel_path.as_posix())
             else:
                 pre_created.append(rel_path.as_posix())
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dest)
+            _atomic_copy_file(src, dest)
             restored += 1
         except OSError as e:
             errors.append(f"还原失败 {rel}：{e}")
@@ -745,6 +1508,8 @@ def rollback_from_backup(backup_dir: Path, log_cb=None) -> dict:
     for rel in info.get("created_files") or []:
         rel_path = _safe_relative_path(rel)
         if rel_path is None:
+            continue
+        if _is_runtime_rel_path(rel_path):
             continue
         dest = _backup_target_path(pre_dir, rel_path, app_root)
         if dest is None:
@@ -761,6 +1526,7 @@ def rollback_from_backup(backup_dir: Path, log_cb=None) -> dict:
         except OSError as e:
             errors.append(f"删除新增文件失败 {rel}：{e}")
 
+    restored += runtime_restore_count
     log(f"已还原 {restored} 个文件，移除 {deleted} 个更新时新增的文件。")
     for msg in errors[:12]:
         log(f"提示：{msg}")
@@ -778,13 +1544,14 @@ def rollback_from_backup(backup_dir: Path, log_cb=None) -> dict:
             "updated_files": pre_updated,
             "created_files": pre_created,
             "skipped_files": [],
+            "runtime_backup": bool(runtime_staged and pre_updated),
         },
     )
     log(f"回退前的当前版本已备份至：{pre_dir}（可再次回退恢复）")
 
     # 4) Sync dependencies when requirements.txt was restored to an older version.
     req_after = (APP_DIR / "requirements.txt").read_bytes() if (APP_DIR / "requirements.txt").exists() else b""
-    if req_after != req_before and req_after:
+    if req_after != req_before and req_after and not is_frozen_app():
         log("检测到 requirements.txt 已恢复为旧版本，正在同步依赖…")
         try:
             subprocess.run(
@@ -797,11 +1564,13 @@ def rollback_from_backup(backup_dir: Path, log_cb=None) -> dict:
             log("依赖同步完成。")
         except Exception as e:
             log(f"依赖自动安装提示：{e}（可重新运行 run.bat 或手动安装）")
+    elif req_after != req_before and req_after and is_frozen_app():
+        log("检测到 requirements.txt 已变化；打包版依赖随 _internal 一起还原，无需单独安装。")
 
     to_version = _read_version_file()
     log(f"回退完成，当前版本：{('v' + to_version) if to_version else '未知'}")
 
-    return {
+    summary = {
         "backup_name": backup_dir.name,
         "restored_count": restored,
         "deleted_count": deleted,
@@ -810,6 +1579,10 @@ def rollback_from_backup(backup_dir: Path, log_cb=None) -> dict:
         "pre_rollback_backup": str(pre_dir),
         "errors": errors,
     }
+    if runtime_staged:
+        summary["method"] = "exe_replace"
+        summary["pending_exe"] = str(Path(sys.executable).resolve())
+    return summary
 
 
 def apply_rollback_zip(zip_path: Path, log_cb=None):
@@ -825,7 +1598,10 @@ def apply_rollback_zip(zip_path: Path, log_cb=None):
     log("正在使用离线回退包：当前版本会先自动备份，可随时再次回退恢复。")
     summary, req_changed = apply_update_zip(Path(zip_path), log_cb=log_cb)
     summary = dict(summary)
-    summary["method"] = "offline_zip"
+    if summary.get("method") == "exe_replace":
+        summary["source"] = "offline_zip"
+    else:
+        summary["method"] = "offline_zip"
     return summary, req_changed
 
 
@@ -870,27 +1646,39 @@ def stage_exe_update(new_exe_path: Path, log_cb=None) -> dict:
     script = UPDATES_DIR / "apply_update.cmd"
     lines = [
         "@echo off",
+        "chcp 65001 >nul",
         "setlocal",
         f'set "TARGET_DIR={target.parent}"',
         f'set "STAGE_DIR={stage_dir}"',
         f'set "EXE_NAME={target.name}"',
+        'set "TRIES=0"',
         "ping -n 2 127.0.0.1 >nul",
-        ":retry",
+        ":retry_copy",
         'copy /Y "%STAGE_DIR%\\%EXE_NAME%" "%TARGET_DIR%\\%EXE_NAME%" >nul 2>nul',
-        "if errorlevel 1 (",
-        "  ping -n 2 127.0.0.1 >nul",
-        "  goto retry",
-        ")",
+        "if not errorlevel 1 goto copy_ok",
+        "set /a TRIES+=1",
+        "if %TRIES% GEQ 30 goto failed",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto retry_copy",
+        ":copy_ok",
+        'set "TRIES=0"',
         'if not exist "%STAGE_DIR%\\_internal" goto launch',
+        ":retry_internal",
         'robocopy "%STAGE_DIR%\\_internal" "%TARGET_DIR%\\_internal" /MIR /NFL /NDL /NJH /NJS /NP >nul',
-        "if errorlevel 8 (",
-        "  ping -n 2 127.0.0.1 >nul",
-        "  goto retry",
-        ")",
+        "if not errorlevel 8 goto launch",
+        "set /a TRIES+=1",
+        "if %TRIES% GEQ 30 goto failed",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto retry_internal",
         ":launch",
         'start "" "%TARGET_DIR%\\%EXE_NAME%"',
         'rmdir /s /q "%STAGE_DIR%" >nul 2>nul',
         'del "%~f0" >nul 2>nul',
+        "exit /b 0",
+        ":failed",
+        'echo Update failed at %DATE% %TIME% > "%STAGE_DIR%\\..\\apply_update_failed.txt"',
+        'start "" "%TARGET_DIR%\\%EXE_NAME%"',
+        "exit /b 1",
     ]
     script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
     _PENDING_RELAUNCH_SCRIPT = script

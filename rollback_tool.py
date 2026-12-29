@@ -23,20 +23,27 @@
 """
 from __future__ import annotations
 
+import html
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -56,8 +63,20 @@ PROTECTED_TOP_DIRS = {
 }
 PROTECTED_EXTS = {".db", ".db-wal", ".db-shm"}
 DEFAULT_REPO = "Adriancanfly/PixivDesktopApp"
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_WEB_BASE = "https://github.com"
+USER_AGENT = "PixivDesktopApp-RollbackTool"
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
 LogFn = Optional[Callable[[str], None]]
+
+
+class _GitHubNotFoundError(RuntimeError):
+    pass
+
+
+class _GitHubRateLimitError(RuntimeError):
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -575,50 +594,336 @@ def find_backup(name_or_path: str) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Online releases (GitHub API via urllib, stdlib only)
+# Online releases (GitHub API with github.com web/Atom fallback, stdlib only)
 # ---------------------------------------------------------------------------
+def _normalize_proxy(proxy: str) -> str:
+    value = (proxy or "").strip()
+    if value and "://" not in value:
+        value = "http://" + value
+    return value
+
+
+def _resolve_proxies(proxy: str = "") -> dict:
+    explicit = _normalize_proxy(proxy)
+    if explicit:
+        return {"http": explicit, "https": explicit}
+    try:
+        system = urllib.request.getproxies() or {}
+    except Exception:
+        system = {}
+    http_proxy = _normalize_proxy(system.get("http") or system.get("https") or "")
+    https_proxy = _normalize_proxy(system.get("https") or system.get("http") or "")
+    result = {}
+    if http_proxy:
+        result["http"] = http_proxy
+    if https_proxy:
+        result["https"] = https_proxy
+    return result
+
+
 def _opener(proxy: str = ""):
-    handlers = []
-    if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    return urllib.request.build_opener(*handlers)
+    proxies = _resolve_proxies(proxy)
+    if proxies:
+        return urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+    return urllib.request.build_opener()
+
+
+def _retry_after_seconds(headers) -> Optional[float]:
+    raw = headers.get("Retry-After") if headers else None
+    if not raw:
+        return None
+    try:
+        return max(0.0, min(float(raw), 5.0))
+    except (TypeError, ValueError):
+        return None
+
+
+def _friendly_url_error(exc: BaseException) -> str:
+    reason = getattr(exc, "reason", exc)
+    detail = " ".join(str(reason).split())
+    if len(detail) > 180:
+        detail = detail[:177] + "..."
+    suffix = f"（{detail}）" if detail else ""
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return f"连接 GitHub 超时，请检查网络或代理后重试{suffix}"
+    if isinstance(reason, ssl.SSLError):
+        return f"连接 GitHub 的 HTTPS 校验失败，请检查系统时间、证书或代理设置{suffix}"
+    if isinstance(reason, (ConnectionError, socket.gaierror)):
+        return f"连接 GitHub 失败，请检查网络或代理设置{suffix}"
+    return f"访问 GitHub 失败{suffix}"
+
+
+def _http_error_excerpt(e) -> str:
+    try:
+        body = e.read(2048)
+    except Exception:
+        body = b""
+    if not body:
+        return ""
+    return " ".join(body.decode("utf-8", errors="replace").split())[:240]
+
+
+def _open_with_retry(opener, req, timeout: int = 15, attempts: int = 3):
+    total_attempts = max(1, int(attempts))
+    for attempt in range(total_attempts):
+        try:
+            return opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code in _RETRYABLE_STATUS_CODES and attempt + 1 < total_attempts:
+                delay = _retry_after_seconds(e.headers)
+                if delay is None:
+                    delay = 0.5 * (2 ** attempt)
+                try:
+                    e.read()
+                except Exception:
+                    pass
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                time.sleep(min(delay, 5.0))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+            if attempt + 1 >= total_attempts:
+                raise
+            time.sleep(0.5 * (2 ** attempt))
+    raise RuntimeError("连接 GitHub 失败，请稍后重试。")
+
+
+def _http_get_text(url: str, proxy: str = "", timeout: int = 15, headers=None, method: str = "GET"):
+    merged = {"User-Agent": USER_AGENT}
+    if headers:
+        merged.update(headers)
+    req = urllib.request.Request(url, headers=merged, method=method)
+    opener = _opener(proxy)
+    try:
+        with _open_with_retry(opener, req, timeout=timeout) as resp:
+            body = b"" if method == "HEAD" else resp.read()
+            return body.decode("utf-8", errors="replace"), resp.geturl()
+    except urllib.error.HTTPError as e:
+        excerpt = _http_error_excerpt(e)
+        response_headers = getattr(e, "headers", None) or {}
+        remaining = response_headers.get("X-RateLimit-Remaining")
+        if e.code in (403, 429) and (
+            str(remaining) == "0" or "rate limit" in excerpt.lower()
+        ):
+            raise _GitHubRateLimitError(
+                f"GitHub 请求被限流 (HTTP {e.code})"
+            ) from e
+        if e.code == 404:
+            raise _GitHubNotFoundError(f"GitHub 页面不存在 (HTTP 404)：{url}") from e
+        suffix = f"：{excerpt}" if excerpt else ""
+        raise RuntimeError(f"GitHub 请求失败 (HTTP {e.code}){suffix}") from e
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+        raise RuntimeError(_friendly_url_error(e)) from e
 
 
 def _http_get_json(url: str, proxy: str = "", timeout: int = 15):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "PixivDesktopApp-RollbackTool",
-        },
-    )
-    opener = _opener(proxy)
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise RuntimeError(f"GitHub 仓库或接口不存在 (404)：{url}") from e
-        body = ""
-        try:
-            body = e.read().decode("utf-8", errors="replace")[:240]
-        except Exception:
-            pass
-        raise RuntimeError(f"GitHub API 请求失败 (HTTP {e.code})：{body}") from e
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"网络请求失败：{e.reason}") from e
+        text, _final_url = _http_get_text(
+            url,
+            proxy=proxy,
+            timeout=timeout,
+            headers={"Accept": "application/vnd.github+json"},
+        )
+        return json.loads(text)
+    except _GitHubNotFoundError as e:
+        raise _GitHubNotFoundError("GitHub API 返回 404") from e
+    except _GitHubRateLimitError as e:
+        raise _GitHubRateLimitError(f"GitHub API 匿名请求已达到限流上限 (HTTP 403/429)") from e
+    except ValueError as e:
+        raise RuntimeError("GitHub API 返回了无法解析的数据。") from e
 
 
-def list_github_releases(proxy: str = "", repo: Optional[str] = None) -> List[dict]:
-    current_version = read_version_file()
-    clean_repo = repo or read_repo()
-    if "/" not in clean_repo:
-        raise ValueError("GitHub 仓库格式应为：用户名/仓库名")
-    data = _http_get_json(
-        f"https://api.github.com/repos/{clean_repo}/releases?per_page=50", proxy=proxy
+def _local_name(tag: str) -> str:
+    return (tag or "").rsplit("}", 1)[-1]
+
+
+def _html_to_text(raw_html: str) -> str:
+    text = raw_html or ""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", "", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    for level in range(1, 5):
+        text = re.sub(rf"(?i)<h{level}[^>]*>", f"\n{'#' * level} ", text)
+        text = re.sub(rf"(?i)</h{level}\s*>", "\n", text)
+    text = re.sub(r"(?i)<li[^>]*>", "• ", text)
+    text = re.sub(r"(?i)</(p|div|li|tr)\s*>", "\n", text)
+    text = re.sub(r"(?s)<[^>]+>", "", text)
+    text = html.unescape(text).replace("\r\n", "\n").replace("\r", "\n")
+    lines: List[str] = []
+    previous_blank = False
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            if lines and not previous_blank:
+                lines.append("")
+            previous_blank = True
+            continue
+        lines.append(line)
+        previous_blank = False
+    return "\n".join(lines).strip()
+
+
+def _extract_tag_from_url(url: str) -> str:
+    match = re.search(r"/releases/tag/([^/?#]+)", url or "")
+    return urllib.parse.unquote(match.group(1)) if match else ""
+
+
+def _parse_atom_releases(xml_text: str) -> List[dict]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise RuntimeError("GitHub Releases 订阅源解析失败。") from exc
+    entries: List[dict] = []
+    for node in root.iter():
+        if _local_name(node.tag) != "entry":
+            continue
+        title = ""
+        updated = ""
+        link = ""
+        content_html = ""
+        for child in node:
+            name = _local_name(child.tag)
+            if name == "title":
+                title = "".join(child.itertext()).strip()
+            elif name == "updated":
+                updated = (child.text or "").strip()
+            elif name == "link":
+                href = child.attrib.get("href", "")
+                rel = child.attrib.get("rel", "alternate")
+                if href and (rel in ("alternate", "") or not link):
+                    link = href
+            elif name == "content":
+                content_html = child.text or ""
+        tag_name = _extract_tag_from_url(link)
+        if not tag_name or not re.match(r"^[vV]?\d", tag_name):
+            continue
+        entries.append(
+            {
+                "tag_name": tag_name,
+                "release_name": title or tag_name,
+                "notes": _html_to_text(content_html),
+                "html_url": link
+                or f"{GITHUB_WEB_BASE}/releases/tag/{urllib.parse.quote(tag_name, safe='')}",
+                "updated": updated,
+                "published_at": updated[:10],
+            }
+        )
+    return entries
+
+
+class _AnchorHrefParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hrefs: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if (tag or "").lower() != "a":
+            return
+        for name, value in attrs:
+            if (name or "").lower() == "href" and value:
+                self.hrefs.append(value)
+                break
+
+
+def _parse_release_assets(html_text: str, clean_repo: str, tag: str):
+    parser = _AnchorHrefParser()
+    try:
+        parser.feed(html_text or "")
+    except Exception:
+        return "", ""
+    repo_prefix = f"/{clean_repo.strip('/').lower()}/releases/download/"
+    for raw_href in parser.hrefs:
+        href = html.unescape(raw_href or "").strip()
+        if not href:
+            continue
+        absolute = urllib.parse.urljoin(GITHUB_WEB_BASE + "/", href).split("#", 1)[0]
+        path = urllib.parse.urlparse(absolute).path
+        if not path.lower().startswith(repo_prefix):
+            continue
+        asset_name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+        if asset_name.lower().endswith(".zip"):
+            return absolute, asset_name
+    return "", ""
+
+
+def _codeload_zip_url(clean_repo: str, tag_name: str) -> str:
+    return (
+        f"{GITHUB_WEB_BASE}/{clean_repo}/archive/refs/tags/"
+        f"{urllib.parse.quote(tag_name, safe='')}.zip"
     )
+
+
+def _has_bundled_exe() -> bool:
+    return (APP_DIR / "PixivDesktopApp.exe").is_file() or (APP_DIR / "_internal").is_dir()
+
+
+def _fetch_atom_releases(proxy: str, clean_repo: str, timeout: int = 15) -> List[dict]:
+    url = f"{GITHUB_WEB_BASE}/{clean_repo}/releases.atom"
+    try:
+        text, _final = _http_get_text(
+            url,
+            proxy=proxy,
+            timeout=timeout,
+            headers={"Accept": "application/atom+xml, application/xml;q=0.9, */*;q=0.8"},
+        )
+    except _GitHubNotFoundError as e:
+        raise _GitHubNotFoundError("GitHub Releases 订阅源不存在 (HTTP 404)") from e
+    if not text.strip():
+        raise RuntimeError("GitHub Releases 订阅源为空。")
+    return _parse_atom_releases(text)
+
+
+def _fetch_latest_web_tag(proxy: str, clean_repo: str, timeout: int = 15) -> str:
+    url = f"{GITHUB_WEB_BASE}/{clean_repo}/releases/latest"
+    try:
+        _text, final_url = _http_get_text(
+            url,
+            proxy=proxy,
+            timeout=timeout,
+            headers={"Accept": "text/html,application/xhtml+xml"},
+            method="HEAD",
+        )
+        return _extract_tag_from_url(final_url)
+    except Exception:
+        return ""
+
+
+def _fetch_release_assets(proxy: str, clean_repo: str, tag: str, timeout: int = 15):
+    url = (
+        f"{GITHUB_WEB_BASE}/{clean_repo}/releases/expanded_assets/"
+        f"{urllib.parse.quote(tag, safe='')}"
+    )
+    try:
+        text, _final = _http_get_text(
+            url,
+            proxy=proxy,
+            timeout=timeout,
+            headers={"Accept": "text/html,application/xhtml+xml"},
+        )
+    except _GitHubNotFoundError:
+        return "", ""
+    return _parse_release_assets(text, clean_repo, tag)
+
+
+def _list_github_releases_api(
+    clean_repo: str,
+    current_version: str,
+    proxy: str = "",
+    timeout: int = 15,
+    per_page: int = 50,
+    max_items: int = 30,
+) -> List[dict]:
+    data = _http_get_json(
+        f"{GITHUB_API_BASE}/repos/{clean_repo}/releases?per_page={int(per_page)}",
+        proxy=proxy,
+        timeout=timeout,
+    )
+    if not isinstance(data, list):
+        raise RuntimeError("GitHub API 返回了无法解析的数据。")
     releases: List[dict] = []
-    for item in data or []:
+    for item in data:
         if item.get("draft"):
             continue
         tag = (item.get("tag_name") or "").strip()
@@ -635,8 +940,8 @@ def list_github_releases(proxy: str = "", repo: Optional[str] = None) -> List[di
                 asset_name = name
                 break
         has_asset = bool(download_url)
-        if not download_url and item.get("zipball_url"):
-            download_url = item["zipball_url"]
+        if not download_url and not _has_bundled_exe():
+            download_url = item.get("zipball_url") or _codeload_zip_url(clean_repo, tag)
             asset_name = f"{clean_repo.replace('/', '_')}_{tag}.zip"
         releases.append(
             {
@@ -645,7 +950,7 @@ def list_github_releases(proxy: str = "", repo: Optional[str] = None) -> List[di
                 "version": tag.lstrip("vV") or tag,
                 "release_name": (item.get("name") or tag).strip(),
                 "notes": (item.get("body") or "").strip(),
-                "html_url": item.get("html_url") or f"https://github.com/{clean_repo}/releases",
+                "html_url": item.get("html_url") or f"{GITHUB_WEB_BASE}/{clean_repo}/releases",
                 "published_at": (item.get("published_at") or "")[:10],
                 "prerelease": bool(item.get("prerelease")),
                 "download_url": download_url,
@@ -653,8 +958,93 @@ def list_github_releases(proxy: str = "", repo: Optional[str] = None) -> List[di
                 "has_asset": has_asset,
             }
         )
+        if len(releases) >= max_items:
+            break
     releases.sort(key=lambda r: split_version(r["tag_name"]), reverse=True)
     return releases
+
+
+def _list_github_releases_web(
+    clean_repo: str,
+    current_version: str,
+    proxy: str = "",
+    timeout: int = 15,
+    max_items: int = 30,
+) -> List[dict]:
+    entries = _fetch_atom_releases(proxy, clean_repo, timeout=timeout)
+    candidates = [
+        entry
+        for entry in entries
+        if re.match(r"^[vV]?\d", entry["tag_name"])
+        and current_version
+        and is_newer_version(current_version, entry["tag_name"])
+    ]
+    candidates.sort(key=lambda entry: split_version(entry["tag_name"]), reverse=True)
+    releases: List[dict] = []
+    for entry in candidates[:max_items]:
+        tag = entry["tag_name"]
+        try:
+            download_url, asset_name = _fetch_release_assets(
+                proxy, clean_repo, tag, timeout=timeout
+            )
+        except Exception:
+            download_url, asset_name = "", ""
+        has_asset = bool(download_url)
+        if not download_url and not _has_bundled_exe():
+            download_url = _codeload_zip_url(clean_repo, tag)
+            asset_name = f"{clean_repo.replace('/', '_')}_{tag}.zip"
+        releases.append(
+            {
+                "repo": clean_repo,
+                "tag_name": tag,
+                "version": tag.lstrip("vV") or tag,
+                "release_name": entry.get("release_name") or tag,
+                "notes": entry.get("notes") or "",
+                "html_url": entry.get("html_url")
+                or f"{GITHUB_WEB_BASE}/{clean_repo}/releases/tag/{urllib.parse.quote(tag, safe='')}",
+                "published_at": entry.get("published_at") or "",
+                "prerelease": not split_version(tag)[1],
+                "download_url": download_url,
+                "asset_name": asset_name,
+                "has_asset": has_asset,
+            }
+        )
+    return releases
+
+
+def _raise_lookup_failure(clean_repo: str, api_exc, web_exc, list_mode: bool):
+    if list_mode:
+        not_found = (
+            f"未在 GitHub 仓库 {clean_repo} 找到任何 Release（请确认仓库名正确且已发布过版本）。"
+        )
+    else:
+        not_found = (
+            f"未在 GitHub 仓库 {clean_repo} 找到已发布的 Release"
+            "（请确认仓库名正确且已发布至少一个 Release）。"
+        )
+    if isinstance(api_exc, _GitHubNotFoundError) and isinstance(web_exc, _GitHubNotFoundError):
+        raise RuntimeError(not_found) from web_exc
+    if isinstance(web_exc, _GitHubNotFoundError):
+        raise RuntimeError(not_found) from web_exc
+    message = str(web_exc) or "访问 GitHub 失败。"
+    if isinstance(api_exc, _GitHubRateLimitError) and "限流" not in message:
+        message += "（GitHub API 匿名额度已用尽，回退通道也未能完成请求）"
+    raise RuntimeError(message) from web_exc
+
+
+def list_github_releases(proxy: str = "", repo: Optional[str] = None) -> List[dict]:
+    current_version = read_version_file()
+    clean_repo = repo or read_repo()
+    if "/" not in clean_repo:
+        raise ValueError("GitHub 仓库格式应为：用户名/仓库名")
+    try:
+        return _list_github_releases_api(clean_repo, current_version, proxy=proxy)
+    except Exception as api_exc:
+        try:
+            return _list_github_releases_web(clean_repo, current_version, proxy=proxy)
+        except Exception as web_exc:
+            _raise_lookup_failure(clean_repo, api_exc, web_exc, list_mode=True)
+            return []
 
 
 def download_file(
@@ -669,30 +1059,88 @@ def download_file(
     if not safe_name.lower().endswith(".zip"):
         safe_name += ".zip"
     dest = UPDATES_DIR / safe_name
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "PixivDesktopApp-RollbackTool"}
-    )
+    part_path = dest.with_name(dest.name + ".part")
     opener = _opener(proxy)
-    try:
-        with opener.open(req, timeout=timeout) as resp, open(dest, "wb") as f:
-            total = int(resp.headers.get("content-length", 0) or 0)
-            done = 0
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-                done += len(chunk)
+    attempts = 3
+
+    def cleanup_part():
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/octet-stream, */*",
+            },
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                headers = getattr(resp, "headers", None) or {}
+                total = int(headers.get("content-length", 0) or 0)
+                encoding = str(headers.get("Content-Encoding") or "").lower()
+                done = 0
+                with open(part_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        if progress_cb:
+                            try:
+                                progress_cb(done, total)
+                            except Exception:
+                                pass
+                if total and encoding in ("", "identity") and done < total:
+                    raise RuntimeError(f"下载不完整（{done}/{total} 字节）")
+            try:
+                os.replace(part_path, dest)
+            except OSError as e:
+                raise RuntimeError(f"保存更新包失败：{e}") from e
+            return dest
+        except urllib.error.HTTPError as e:
+            cleanup_part()
+            excerpt = _http_error_excerpt(e)
+            if e.code == 404:
+                raise RuntimeError("下载更新包失败：文件不存在或已被删除 (HTTP 404)。") from e
+            if e.code in (403, 429):
+                suffix = f"：{excerpt}" if excerpt else ""
+                raise RuntimeError(
+                    f"下载更新包失败：GitHub 请求被限流 (HTTP {e.code})，"
+                    f"请稍后重试或检查代理设置{suffix}"
+                ) from e
+            if e.code in _RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+                delay = _retry_after_seconds(e.headers)
+                if delay is None:
+                    delay = 0.5 * (2 ** attempt)
                 if progress_cb:
                     try:
-                        progress_cb(done, total)
+                        progress_cb(0, 0)
                     except Exception:
                         pass
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"下载失败 (HTTP {e.code})") from e
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"下载失败：{e.reason}") from e
-    return dest
+                time.sleep(min(delay, 5.0))
+                continue
+            suffix = f"：{excerpt}" if excerpt else ""
+            raise RuntimeError(f"下载更新包失败 (HTTP {e.code}){suffix}") from e
+        except RuntimeError:
+            cleanup_part()
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+            cleanup_part()
+            if attempt + 1 >= attempts:
+                raise RuntimeError("下载更新包失败：" + _friendly_url_error(e)) from e
+            if progress_cb:
+                try:
+                    progress_cb(0, 0)
+                except Exception:
+                    pass
+            time.sleep(0.6 * (2 ** attempt))
+    cleanup_part()
+    raise RuntimeError("下载更新包失败：重试多次后仍未完成，请检查网络或代理设置。")
 
 
 # ---------------------------------------------------------------------------
