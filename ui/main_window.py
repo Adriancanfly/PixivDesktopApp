@@ -197,7 +197,11 @@ class MainWindow(FramelessMainWindow):
             self.local_page.refresh_all()
         elif index == 2 and self._duplicate_dirty:
             self._duplicate_dirty = False
-            self.duplicate_page.refresh_groups()
+            refresher = getattr(self.duplicate_page, "refresh_groups_async", None)
+            if callable(refresher):
+                refresher()
+            else:
+                self.duplicate_page.refresh_groups()
 
     def _switch_page(self, index):
         self.sidebar.select_page(index)
@@ -207,7 +211,7 @@ class MainWindow(FramelessMainWindow):
         title, subtitle = (
             ("本地资料库", "浏览已保存的作品、画师与标签"),
             ("在线探索", f"在 {source_name} 浏览作品、关注与收藏"),
-            ("本地查重", "扫描本地相似图片并处理重复"),
+            ("跨站点查重", "仅比较不同站点的相似图片并处理重复"),
             ("自动下载", f"{source_name} 同步、下载与占位图修复"),
         )[index]
         self.page_title.setText(title)
@@ -215,7 +219,7 @@ class MainWindow(FramelessMainWindow):
         chip = (
             "本地归档",
             f"{source_name} 在线",
-            "相似度查重",
+            "跨站点查重",
             f"{source_name} 同步",
         )[index]
         self.header_chip.setText(chip)

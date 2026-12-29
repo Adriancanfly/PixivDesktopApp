@@ -14,6 +14,8 @@ from PyInstaller.utils.hooks import collect_all
 datas = [("assets/app.ico", "assets")]
 binaries = []
 hiddenimports = [
+    "concurrent.futures.process",
+    "multiprocessing",
     "pixivpy3",
     "cloudscraper",
     "socks",

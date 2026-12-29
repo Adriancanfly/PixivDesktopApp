@@ -435,6 +435,53 @@ class LibraryServiceTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual((row["reason"], row["origin"]), ("hash_similar", "scan"))
 
+    def test_rebuild_scan_pairs_skips_same_source_matches(self):
+        img1 = self.tmp / "same1.png"
+        img2 = self.tmp / "same2.png"
+        Image.new("RGB", (50, 50), (1, 2, 3)).save(img1)
+        Image.new("RGB", (50, 50), (1, 2, 3)).save(img2)
+        self._add_work("pixiv", 501, img=img1)
+        self._add_work("pixiv", 502, img=img2)
+        for iid in (501, 502):
+            self.db.upsert_image_hash(
+                "pixiv",
+                iid,
+                0,
+                {
+                    "sha256": f"same-{iid}",
+                    "phash": "0" * 16,
+                    "dhash": "0" * 16,
+                    "width": 50,
+                    "height": 50,
+                    "aspect": 1.0,
+                },
+            )
+
+        self.assertEqual(ls.rebuild_scan_pairs(self.db, threshold=8), 0)
+        self.assertEqual(self.db.get_pending_duplicate_groups(), [])
+        self.assertEqual(
+            self.db._conn().execute(
+                "SELECT COUNT(*) FROM duplicate_pairs"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_register_saved_image_skips_same_source_matches(self):
+        img1 = self.tmp / "pixiv-same1.png"
+        img2 = self.tmp / "pixiv-same2.png"
+        Image.new("RGB", (64, 64), (20, 40, 60)).save(img1)
+        Image.new("RGB", (64, 64), (20, 40, 60)).save(img2)
+        self._add_work("pixiv", 511, img=img1)
+        self._add_work("pixiv", 512, img=img2)
+        ls.register_saved_image(self.db, "pixiv", 511, 0, str(img1), self.cfg)
+
+        result = ls.register_saved_image(
+            self.db, "pixiv", 512, 0, str(img2), self.cfg
+        )
+
+        self.assertEqual(result["matches"], [])
+        self.assertEqual(self.db.get_pending_duplicate_groups(), [])
+
     def test_per_page_suppression_skips_only_suppressed_pixiv_page(self):
         payload = BytesIO()
         Image.new("RGB", (24, 24), (100, 30, 20)).save(payload, "PNG")

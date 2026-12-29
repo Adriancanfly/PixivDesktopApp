@@ -1,7 +1,17 @@
+from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import (
+    QObject,
+    QRunnable,
+    QSize,
+    Qt,
+    QThread,
+    QThreadPool,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -16,14 +26,99 @@ from PySide6.QtWidgets import (
 import library_service
 from ui.dialogs import ask, error, info
 from ui.liquid_glass import LiquidGlassPanel
-from workers import HashScanWorker
+from workers import HashScanWorker, PairRebuildWorker
+
+
+GROUP_PAGE_SIZE = 12
+THUMB_SIZE = 180
+THUMB_CACHE_MAX = 300
+
+
+class _RefreshGroupsWorker(QThread):
+    """Load pending groups and missing-hash count off the UI thread."""
+
+    loaded = Signal(int, object, int)
+    failed = Signal(int, str)
+
+    def __init__(self, db, request_id, parent=None):
+        super().__init__(parent)
+        self.db = db
+        self.request_id = int(request_id)
+
+    def run(self):
+        try:
+            groups = self.db.get_pending_duplicate_groups()
+            try:
+                missing = len(self.db.get_images_missing_hashes())
+            except Exception:
+                missing = -1
+            self.loaded.emit(self.request_id, groups, missing)
+        except Exception as exc:
+            self.failed.emit(self.request_id, str(exc))
+
+
+class _DuplicateThumbSignals(QObject):
+    loaded = Signal(int, str, QImage)
+
+
+class _DuplicateThumbTask(QRunnable):
+    """Decode and center-crop a duplicate-card thumbnail off the UI thread."""
+
+    def __init__(self, generation, path, signals):
+        super().__init__()
+        self.generation = int(generation)
+        self.path = str(path)
+        self.signals = signals
+
+    def _emit_empty(self):
+        self.signals.loaded.emit(self.generation, self.path, QImage())
+
+    def run(self):
+        source = Path(self.path)
+        try:
+            if not source.is_file():
+                self._emit_empty()
+                return
+        except OSError:
+            self._emit_empty()
+            return
+        reader = QImageReader(self.path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.isValid() and size.width() > 0 and size.height() > 0:
+            target = size.scaled(
+                QSize(THUMB_SIZE, THUMB_SIZE), Qt.KeepAspectRatioByExpanding
+            )
+            max_edge = THUMB_SIZE * 4
+            if max(target.width(), target.height()) > max_edge:
+                target = size.scaled(
+                    QSize(max_edge, max_edge), Qt.KeepAspectRatio
+                )
+            reader.setScaledSize(target)
+        image = reader.read()
+        if image.isNull():
+            image = QImage(self.path)
+        if image.isNull():
+            self._emit_empty()
+            return
+        image = image.scaled(
+            THUMB_SIZE,
+            THUMB_SIZE,
+            Qt.KeepAspectRatioByExpanding,
+            Qt.SmoothTransformation,
+        )
+        left = max(0, (image.width() - THUMB_SIZE) // 2)
+        top = max(0, (image.height() - THUMB_SIZE) // 2)
+        cropped = image.copy(left, top, THUMB_SIZE, THUMB_SIZE)
+        self.signals.loaded.emit(self.generation, self.path, cropped)
 
 
 class DuplicateReviewWidget(QWidget):
-    """Review-only local similarity candidates.
+    """Review-only cross-site similarity candidates.
 
-    Perceptual hashes only create candidates.  This page is the sole place
-    where a user can confirm removal of a similar image.
+    Perceptual hashes only create candidates, and only between different
+    sources (same-site look-alikes are usually intentional variations).  This
+    page is the sole place where a user can confirm removal of a similar image.
     """
 
     library_changed = Signal()
@@ -35,12 +130,33 @@ class DuplicateReviewWidget(QWidget):
         self.registry = registry
         self.db = db
         self.config = config
+        self._shutting_down = False
         self._scan_worker = None
+        self._pair_rebuild_worker = None
+        self._pending_threshold = None
+        self._refresh_worker = None
+        self._refresh_request_id = 0
+        self._refresh_pending = False
+        self._status_after_refresh = None
         self.groups = []
         self.group_cards = []
+        self._render_limit = GROUP_PAGE_SIZE
+        self._thumb_generation = 0
+        self._thumb_cache = OrderedDict()
+        self._thumb_labels = {}
+        self._thumb_signals = _DuplicateThumbSignals(self)
+        self._thumb_signals.loaded.connect(self._on_thumbnail_loaded)
+        self._thumb_pool = QThreadPool(self)
+        self._thumb_pool.setMaxThreadCount(
+            min(3, max(1, QThreadPool.globalInstance().maxThreadCount()))
+        )
+        self._threshold_timer = QTimer(self)
+        self._threshold_timer.setSingleShot(True)
+        self._threshold_timer.setInterval(180)
+        self._threshold_timer.timeout.connect(self._start_pair_rebuild)
 
         self._build_ui()
-        self.refresh_groups()
+        self.refresh_groups_async()
 
     def _config_get(self, key, default=None):
         getter = getattr(self.config, "get", None)
@@ -71,10 +187,10 @@ class DuplicateReviewWidget(QWidget):
 
         intro = QVBoxLayout()
         intro.setSpacing(2)
-        title = QLabel("本地查重")
+        title = QLabel("跨站点查重")
         title.setProperty("role", "section")
         intro.addWidget(title)
-        hint = QLabel("感知哈希只生成候选，不会自动删除图片")
+        hint = QLabel("仅比较不同站点的相似图片；感知哈希只生成候选，不会自动删除")
         hint.setProperty("role", "hint")
         intro.addWidget(hint)
         toolbar.addLayout(intro, 1)
@@ -93,7 +209,7 @@ class DuplicateReviewWidget(QWidget):
         self.threshold_spin.valueChanged.connect(self._on_threshold_changed)
         toolbar.addWidget(self.threshold_spin)
 
-        self.scan_button = QPushButton("扫描相似图片")
+        self.scan_button = QPushButton("扫描跨站点相似图片")
         self.scan_button.setObjectName("primaryBtn")
         self.scan_button.clicked.connect(self.start_scan)
         toolbar.addWidget(self.scan_button)
@@ -104,7 +220,7 @@ class DuplicateReviewWidget(QWidget):
         toolbar.addWidget(self.stop_button)
 
         refresh_button = QPushButton("刷新")
-        refresh_button.clicked.connect(self.refresh_groups)
+        refresh_button.clicked.connect(lambda: self.refresh_groups_async())
         toolbar.addWidget(refresh_button)
 
         self.progress_bar = QProgressBar()
@@ -131,6 +247,14 @@ class DuplicateReviewWidget(QWidget):
         self.content_layout.setContentsMargins(0, 0, 4, 0)
         self.content_layout.setSpacing(12)
         self.content_layout.setAlignment(Qt.AlignTop)
+        self.groups_layout = QVBoxLayout()
+        self.groups_layout.setSpacing(12)
+        self.content_layout.addLayout(self.groups_layout)
+        self.load_more_button = QPushButton("加载更多")
+        self.load_more_button.clicked.connect(self.load_more_groups)
+        self.load_more_button.setVisible(False)
+        self.content_layout.addWidget(self.load_more_button)
+        self.content_layout.addStretch()
         self.scroll.setWidget(self.content)
         root.addWidget(self.scroll, 1)
 
@@ -150,44 +274,144 @@ class DuplicateReviewWidget(QWidget):
             elif child_layout is not None:
                 DuplicateReviewWidget._clear_layout(child_layout)
 
-    def refresh_groups(self):
-        self._update_scan_button()
-        threshold = self.threshold_spin.value()
-        try:
-            groups = self.db.get_pending_duplicate_groups()
-        except Exception as exc:
-            self.groups = []
-            self._render_groups()
-            self._set_status(f"刷新失败：{exc}")
+    def refresh_groups_async(self, status_message=None):
+        if self._shutting_down:
             return
+        if status_message is not None:
+            self._status_after_refresh = status_message
+        self._refresh_request_id += 1
+        self._refresh_pending = True
+        self._start_refresh_worker()
+
+    def _start_refresh_worker(self):
+        if self._shutting_down:
+            return
+        if self._refresh_worker is not None:
+            return
+        if not self._refresh_pending:
+            return
+        self._refresh_pending = False
+        worker = _RefreshGroupsWorker(
+            self.db, self._refresh_request_id, self
+        )
+        worker.loaded.connect(self._on_groups_loaded)
+        worker.failed.connect(self._on_groups_failed)
+        worker.finished.connect(self._on_refresh_worker_finished)
+        self._refresh_worker = worker
+        self._set_status("正在刷新查重候选…")
+        worker.start()
+
+    def _on_groups_loaded(self, request_id, groups, missing):
+        if self._shutting_down or int(request_id) != self._refresh_request_id:
+            return
+        self._update_scan_button(missing)
+        threshold = int(self.threshold_spin.value())
         self.groups = [
             group for group in groups
             if int(group.get("distance", 0) or 0) <= threshold
         ]
+        self._render_limit = GROUP_PAGE_SIZE
         self._render_groups()
-        if not self.groups:
+        status = self._status_after_refresh
+        self._status_after_refresh = None
+        if status:
+            self._set_status(status)
+        elif not self.groups:
+            self._set_status("暂无待处理候选")
+        else:
+            self._set_status(f"待处理 {len(self.groups)} 组")
+
+    def _on_groups_failed(self, request_id, message):
+        if self._shutting_down or int(request_id) != self._refresh_request_id:
+            return
+        self._status_after_refresh = None
+        self.groups = []
+        self._render_groups()
+        self._set_status(f"刷新失败：{message}")
+
+    def _on_refresh_worker_finished(self):
+        worker = self._refresh_worker
+        self._refresh_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if self._shutting_down:
+            return
+        if self._refresh_pending:
+            self._start_refresh_worker()
+
+    def is_refreshing(self):
+        if self._refresh_pending:
+            return True
+        worker = self._refresh_worker
+        return worker is not None and worker.isRunning()
+
+    def refresh_groups(self):
+        """Synchronous compatibility path; UI interactions use the async one."""
+        if self._shutting_down:
+            return
+        try:
+            groups = self.db.get_pending_duplicate_groups()
+            try:
+                missing = len(self.db.get_images_missing_hashes())
+            except Exception:
+                missing = -1
+        except Exception as exc:
+            self._update_scan_button()
+            self.groups = []
+            self._render_groups()
+            self._set_status(f"刷新失败：{exc}")
+            return
+        self._update_scan_button(missing)
+        threshold = int(self.threshold_spin.value())
+        self.groups = [
+            group for group in groups
+            if int(group.get("distance", 0) or 0) <= threshold
+        ]
+        self._render_limit = GROUP_PAGE_SIZE
+        self._render_groups()
+        status = self._status_after_refresh
+        self._status_after_refresh = None
+        if status:
+            self._set_status(status)
+        elif not self.groups:
             self._set_status("暂无待处理候选")
         else:
             self._set_status(f"待处理 {len(self.groups)} 组")
 
     def _render_groups(self):
-        self._clear_layout(self.content_layout)
+        self._thumb_generation += 1
+        self._thumb_labels = {}
+        self._thumb_pool.clear()
+        self._clear_layout(self.groups_layout)
         self.group_cards = []
         if not self.groups:
-            empty = QLabel("暂无待处理相似图片，点击「扫描相似图片」")
+            empty = QLabel("暂无待处理跨站点相似图片，点击「扫描跨站点相似图片」")
             empty.setObjectName("duplicateEmptyState")
             empty.setAlignment(Qt.AlignCenter)
             empty.setMinimumHeight(180)
             empty.setProperty("role", "hint")
-            self.content_layout.addWidget(empty)
-            self.content_layout.addStretch()
+            self.groups_layout.addWidget(empty)
+            self.load_more_button.setVisible(False)
             return
 
-        for group in self.groups:
+        visible = self.groups[: self._render_limit]
+        for group in visible:
             card = self._create_group_card(group)
             self.group_cards.append(card)
-            self.content_layout.addWidget(card)
-        self.content_layout.addStretch()
+            self.groups_layout.addWidget(card)
+
+        remaining = len(self.groups) - len(visible)
+        if remaining > 0:
+            self.load_more_button.setText(f"加载更多（还有 {remaining} 组）")
+            self.load_more_button.setVisible(True)
+        else:
+            self.load_more_button.setVisible(False)
+
+    def load_more_groups(self):
+        if self._render_limit >= len(self.groups):
+            return
+        self._render_limit += GROUP_PAGE_SIZE
+        self._render_groups()
 
     def _create_group_card(self, group):
         card = LiquidGlassPanel(
@@ -229,15 +453,24 @@ class DuplicateReviewWidget(QWidget):
         layout.setSpacing(6)
 
         thumb = QLabel()
-        thumb.setFixedSize(180, 180)
+        thumb.setFixedSize(THUMB_SIZE, THUMB_SIZE)
         thumb.setAlignment(Qt.AlignCenter)
         path = str(item.get("file_path") or "")
-        pixmap = self._thumbnail(path)
-        if pixmap is None:
+        if not path:
             thumb.setText("文件缺失")
             thumb.setProperty("role", "hint")
+        elif path in self._thumb_cache:
+            self._thumb_cache.move_to_end(path)
+            thumb.setPixmap(self._thumb_cache[path])
         else:
-            thumb.setPixmap(pixmap)
+            thumb.setText("加载中…")
+            thumb.setProperty("role", "hint")
+            self._thumb_labels.setdefault(path, []).append(thumb)
+            self._thumb_pool.start(
+                _DuplicateThumbTask(
+                    self._thumb_generation, path, self._thumb_signals
+                )
+            )
         layout.addWidget(thumb, 0, Qt.AlignHCenter)
 
         badge = "新下载" if item.get("is_fresh") else self._source_name(item.get("source"))
@@ -262,26 +495,35 @@ class DuplicateReviewWidget(QWidget):
         layout.addWidget(keep_button)
         return widget
 
-    @staticmethod
-    def _thumbnail(path):
-        if not path or not Path(path).exists():
-            return None
-        pixmap = QPixmap(path)
+    def _on_thumbnail_loaded(self, generation, path, image):
+        if self._shutting_down or int(generation) != self._thumb_generation:
+            return
+        labels = self._thumb_labels.pop(path, None) or []
+        if image is None or image.isNull():
+            for label in labels:
+                try:
+                    label.setText("文件缺失")
+                except RuntimeError:
+                    pass
+            return
+        pixmap = QPixmap.fromImage(image)
         if pixmap.isNull():
-            return None
-        size = 180
-        scaled = pixmap.scaled(
-            size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-        )
-        left = max(0, (scaled.width() - size) // 2)
-        top = max(0, (scaled.height() - size) // 2)
-        return scaled.copy(left, top, size, size)
+            return
+        self._thumb_cache[path] = pixmap
+        self._thumb_cache.move_to_end(path)
+        while len(self._thumb_cache) > THUMB_CACHE_MAX:
+            self._thumb_cache.popitem(last=False)
+        for label in labels:
+            try:
+                label.setPixmap(pixmap)
+            except RuntimeError:
+                pass
 
     def _ignore_group(self, group):
         for pair_id in group.get("pair_ids", []):
             self.db.ignore_duplicate_pair(pair_id)
-        self.refresh_groups()
-        self._set_status("已忽略该候选组")
+        self._status_after_refresh = "已忽略该候选组"
+        self.refresh_groups_async()
 
     def _keep_item(self, group, kept):
         others = [
@@ -328,13 +570,6 @@ class DuplicateReviewWidget(QWidget):
             except Exception as exc:
                 delete_errors.append(exc)
 
-        try:
-            self.refresh_groups()
-        except Exception:
-            # A refresh failure must not turn a completed delete into an
-            # unhandled exception in the button callback.
-            pass
-
         deleted = len(deleted_paths)
         if delete_errors or (expected > 0 and deleted == 0):
             error(
@@ -342,7 +577,8 @@ class DuplicateReviewWidget(QWidget):
                 "删除失败",
                 "删除失败（文件可能被占用或无权限）",
             )
-            self._set_status("删除失败（文件可能被占用或无权限）")
+            self._status_after_refresh = "删除失败（文件可能被占用或无权限）"
+            self.refresh_groups_async()
             return
         if deleted < expected:
             info(
@@ -351,31 +587,97 @@ class DuplicateReviewWidget(QWidget):
                 f"部分删除失败（已删除 {deleted}/{expected} 个文件）",
             )
             self.library_changed.emit()
-            self._set_status(f"部分删除失败（已删除 {deleted}/{expected} 个文件）")
+            self._status_after_refresh = f"部分删除失败（已删除 {deleted}/{expected} 个文件）"
+            self.refresh_groups_async()
             return
 
         self.library_changed.emit()
-        self._set_status(f"已删除 {deleted}/{expected} 个文件")
+        self._status_after_refresh = f"已删除 {deleted}/{expected} 个文件"
+        self.refresh_groups_async()
 
     def _on_threshold_changed(self, value):
         threshold = int(value)
         self._config_set("dedup_phash_threshold", threshold)
-        try:
-            rebuilt = library_service.rebuild_scan_pairs(self.db, threshold)
-        except Exception as exc:
-            self.refresh_groups()
-            self._set_status(f"阈值已保存，但重建候选失败：{exc}")
-            return
-        self.refresh_groups()
-        self._set_status(f"已更新阈值 {threshold}，已重建候选（{rebuilt} 组）")
+        self._pending_threshold = threshold
+        self._set_status(f"阈值已更新为 {threshold}，正在重建候选…")
+        self._threshold_timer.start()
 
-    def _update_scan_button(self):
-        try:
-            missing = len(self.db.get_images_missing_hashes())
-        except Exception:
-            missing = 0
+    def _start_pair_rebuild(self):
+        if self._shutting_down:
+            return
+        if self._pair_rebuild_worker is not None:
+            return
+        threshold = self._pending_threshold
+        if threshold is None:
+            threshold = int(self.threshold_spin.value())
+        self._pending_threshold = None
+        worker = PairRebuildWorker(self.db, threshold)
+        worker.finished_summary.connect(self._on_pair_rebuild_finished)
+        worker.failed.connect(self._on_pair_rebuild_failed)
+        worker.finished.connect(self._on_pair_rebuild_worker_finished)
+        self._pair_rebuild_worker = worker
+        worker.start()
+
+    def _on_pair_rebuild_finished(self, summary):
+        if self._shutting_down:
+            return
+        worker = self._pair_rebuild_worker
+        if worker is not None:
+            threshold = int(getattr(worker, "threshold", self.threshold_spin.value()))
+        else:
+            threshold = int(self.threshold_spin.value())
+        pending = self._pending_threshold
+        if pending is not None and int(pending) != threshold:
+            self._status_after_refresh = None
+            self._set_status(f"阈值已更新为 {int(pending)}，正在重建候选…")
+            return
+        self._pending_threshold = None
+        self._threshold_timer.stop()
+        if summary.get("stopped"):
+            self._status_after_refresh = "候选重建已停止"
+        else:
+            rebuilt = int(summary.get("rebuilt", 0) or 0)
+            self._status_after_refresh = (
+                f"已更新阈值 {threshold}，已重建候选（{rebuilt} 组）"
+            )
+        self.refresh_groups_async()
+
+    def _on_pair_rebuild_failed(self, message):
+        if self._shutting_down:
+            return
+        self._pending_threshold = None
+        self._threshold_timer.stop()
+        self._status_after_refresh = f"阈值已保存，但重建候选失败：{message}"
+        self.refresh_groups_async()
+
+    def _on_pair_rebuild_worker_finished(self):
+        worker = self._pair_rebuild_worker
+        self._pair_rebuild_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if self._shutting_down:
+            return
+        if self._pending_threshold is not None:
+            self._threshold_timer.stop()
+            self._start_pair_rebuild()
+
+    def is_rebuilding_pairs(self):
+        if self._threshold_timer.isActive():
+            return True
+        if self._pending_threshold is not None:
+            return True
+        worker = self._pair_rebuild_worker
+        return worker is not None and worker.isRunning()
+
+    def _update_scan_button(self, missing=None):
+        if missing is None or int(missing) < 0:
+            try:
+                missing = len(self.db.get_images_missing_hashes())
+            except Exception:
+                missing = 0
+        missing = int(missing)
         self.scan_button.setText(
-            f"扫描相似图片 ({missing})" if missing else "扫描相似图片"
+            f"扫描跨站点相似图片 ({missing})" if missing else "扫描跨站点相似图片"
         )
 
     def _set_status(self, message):
@@ -390,6 +692,8 @@ class DuplicateReviewWidget(QWidget):
         self.progress_changed.emit(current, total, message)
 
     def start_scan(self):
+        if self._shutting_down:
+            return
         if self._scan_worker is not None and self._scan_worker.isRunning():
             return
         self._scan_worker = HashScanWorker(self.db, self.config)
@@ -408,7 +712,6 @@ class DuplicateReviewWidget(QWidget):
         self.scan_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.progress_bar.setVisible(False)
-        self.refresh_groups()
         if summary.get("stopped"):
             message = "扫描已停止"
         else:
@@ -418,7 +721,8 @@ class DuplicateReviewWidget(QWidget):
             )
             if summary.get("failed"):
                 message += f"，失败 {summary['failed']} 张"
-        self._set_status(message)
+        self._status_after_refresh = message
+        self.refresh_groups_async()
 
     def _on_scan_failed(self, message):
         self.scan_button.setEnabled(True)
@@ -432,11 +736,33 @@ class DuplicateReviewWidget(QWidget):
             self._set_status("正在停止扫描…")
 
     def is_busy(self):
-        return self._scan_worker is not None and self._scan_worker.isRunning()
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            return True
+        worker = self._pair_rebuild_worker
+        return worker is not None and worker.isRunning()
 
     def shutdown(self):
+        self._shutting_down = True
+        self._threshold_timer.stop()
+        self._pending_threshold = None
         self.stop_scan()
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.wait(3000)
+        rebuild_worker = self._pair_rebuild_worker
+        if rebuild_worker is not None:
+            try:
+                rebuild_worker.stop()
+            except Exception:
+                pass
+            if rebuild_worker.isRunning():
+                rebuild_worker.wait(3000)
+        refresh_worker = self._refresh_worker
+        if refresh_worker is not None and refresh_worker.isRunning():
+            refresh_worker.wait(3000)
+        try:
+            self._thumb_pool.clear()
+            self._thumb_pool.waitForDone(3000)
+        except Exception:
+            pass
         self.scan_button.setEnabled(True)
         self.stop_button.setEnabled(False)

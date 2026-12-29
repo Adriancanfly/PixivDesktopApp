@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -64,6 +65,50 @@ class HashScanLogicTests(unittest.TestCase):
         pair_id = groups[0]["pair_ids"][0]
         db.ignore_duplicate_pair(pair_id)
         self.assertEqual(db.get_pending_duplicate_groups(), [])
+
+    def test_hash_scan_worker_skips_same_source_candidates(self):
+        class FakeDB:
+            def __init__(self):
+                self.pair_calls = 0
+
+            def get_images_missing_hashes(self):
+                return [{
+                    "source": "pixiv",
+                    "illust_id": 1,
+                    "page_index": 0,
+                    "file_path": "fake.png",
+                }]
+
+            def upsert_image_hash(self, *args, **kwargs):
+                pass
+
+            def get_image_hashes(self):
+                return [
+                    {
+                        "source": "pixiv",
+                        "illust_id": index + 2,
+                        "page_index": 0,
+                        "phash": "0" * 16,
+                        "aspect": 1.0,
+                    }
+                    for index in range(5)
+                ]
+
+            def add_duplicate_pair(self, *args, **kwargs):
+                self.pair_calls += 1
+
+        fake_db = FakeDB()
+        worker = HashScanWorker(fake_db, {"dedup_phash_threshold": 8})
+        summaries = []
+        worker.finished_summary.connect(summaries.append)
+        with patch(
+            "workers.compute_image_hashes",
+            return_value={"phash": "0" * 16, "aspect": 1.0},
+        ):
+            worker.run()
+
+        self.assertEqual(fake_db.pair_calls, 0)
+        self.assertEqual(summaries[0]["pairs_added"], 0)
 
 
 class DuplicateReviewUiTests(unittest.TestCase):
@@ -138,6 +183,36 @@ class DuplicateReviewUiTests(unittest.TestCase):
             },
         )
 
+    def _wait_until(self, predicate, timeout=4.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        self.app.processEvents()
+        return predicate()
+
+    def test_async_refresh_does_not_block_ui_thread(self):
+        calls = []
+
+        def slow_groups():
+            time.sleep(0.25)
+            calls.append(1)
+            return []
+
+        with patch.object(
+            self.db, "get_pending_duplicate_groups", side_effect=slow_groups
+        ):
+            started = time.perf_counter()
+            self.widget.refresh_groups_async()
+            elapsed = time.perf_counter() - started
+            self.assertLess(elapsed, 0.15)
+            self.assertEqual(calls, [])
+            self.assertTrue(self._wait_until(lambda: len(calls) == 1))
+        self.app.processEvents()
+        self.assertTrue(self._wait_until(lambda: not self.widget.is_refreshing()))
+
     def test_threshold_change_without_hashes_does_not_crash(self):
         self.widget.threshold_spin.setValue(5)
         self.app.processEvents()
@@ -150,7 +225,13 @@ class DuplicateReviewUiTests(unittest.TestCase):
         self._add_hashed_work("atfbooru", 2, "000000000000001f")
 
         self.widget.threshold_spin.setValue(2)
-        self.app.processEvents()
+        self.assertTrue(
+            self._wait_until(
+                lambda: self.cfg.get("dedup_phash_threshold") == 2
+                and not self.widget.is_refreshing()
+                and not self.widget.is_rebuilding_pairs()
+            )
+        )
         self.assertEqual(self.cfg.get("dedup_phash_threshold"), 2)
         self.assertEqual(self.widget.groups, [])
         self.assertEqual(
@@ -161,7 +242,13 @@ class DuplicateReviewUiTests(unittest.TestCase):
         )
 
         self.widget.threshold_spin.setValue(8)
-        self.app.processEvents()
+        self.assertTrue(
+            self._wait_until(
+                lambda: len(self.widget.groups) == 1
+                and not self.widget.is_refreshing()
+                and not self.widget.is_rebuilding_pairs()
+            )
+        )
         self.assertEqual(self.cfg.get("dedup_phash_threshold"), 8)
         self.assertEqual(len(self.widget.groups), 1)
         self.assertEqual(self.widget.groups[0]["distance"], 5)

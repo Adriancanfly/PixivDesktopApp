@@ -148,6 +148,19 @@ class DatabaseDedupTests(unittest.TestCase):
         self.db.delete_illust(2, source="atfbooru")
         self.assertEqual(self.db.get_pending_duplicate_groups(), [])
 
+    def test_pending_groups_exclude_same_source_pairs(self):
+        _mk_work(self.db, "pixiv", 1, 10, "A", self.tmp / "1.jpg")
+        _mk_work(self.db, "pixiv", 2, 10, "A", self.tmp / "2.jpg")
+        self.db.add_duplicate_pair(
+            {"source": "pixiv", "illust_id": 1, "page_index": 0},
+            {"source": "pixiv", "illust_id": 2, "page_index": 0},
+            distance=1,
+            aspect_delta=0.0,
+            reason="hash_similar",
+            origin="scan",
+        )
+        self.assertEqual(self.db.get_pending_duplicate_groups(), [])
+
     def test_add_duplicate_pair_preserves_terminal_status_and_updates_metadata(self):
         a = {"source": "pixiv", "illust_id": 1, "page_index": 0}
         b = {"source": "atfbooru", "illust_id": 2, "page_index": 0}

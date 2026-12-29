@@ -118,7 +118,7 @@ class SettingsDialog(GlassDialog):
             bool(self.config.get("auto_skip_exact_duplicates", True))
         )
         self.auto_skip_dupes_cb.setToolTip(
-            "感知哈希相似永远不会自动跳过，只会在本地查重页提示。"
+            "感知哈希相似永远不会自动跳过，只会在跨站点查重页提示不同站点的相似图片。"
         )
         form.addRow("", self.auto_skip_dupes_cb)
 

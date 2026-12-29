@@ -145,14 +145,18 @@ def precheck_exact_duplicate(db, source, illust, links, config) -> dict | None:
     return None
 
 
-def rebuild_scan_pairs(db, threshold=8, aspect_tolerance=0.10) -> int:
+def rebuild_scan_pairs(
+    db, threshold=8, aspect_tolerance=0.10, stop_check=None
+) -> int:
     """Recompute review-only pHash candidates for every hashed image.
 
     Changing the threshold in the review page previously only filtered the
     groups that already existed.  This rebuilds the candidate set from all
     stored hashes so a higher (or lower) threshold actually takes effect.
     Perceptual similarity only creates review candidates; it never skips or
-    deletes anything.
+    deletes anything.  Similarity is only compared across different sources:
+    images from the same site are usually variants, and a site's own download
+    path already avoids saving the same artwork twice.
     """
     try:
         threshold = int(threshold)
@@ -163,44 +167,64 @@ def rebuild_scan_pairs(db, threshold=8, aspect_tolerance=0.10) -> int:
     if len(records) < 2:
         return 0
 
-    index = HashIndex(records)
+    by_source = {}
+    for record in records:
+        by_source.setdefault(str(record["source"]), []).append(record)
+    sources = sorted(by_source)
+    if len(sources) < 2:
+        return 0
+
+    indexes = {}
     seen_pairs = set()
     added = 0
-    for record in records:
-        current = (
-            str(record["source"]),
-            int(record["illust_id"]),
-            int(record["page_index"]),
-        )
-        hits = index.query(
-            record["phash"],
-            float(record.get("aspect") or 0),
-            threshold=threshold,
-            aspect_tolerance=aspect_tolerance,
-        )
-        for other, distance, aspect_delta in hits:
-            candidate = (
-                str(other["source"]),
-                int(other["illust_id"]),
-                int(other["page_index"]),
-            )
-            if candidate == current:
-                continue
-            pair_key = tuple(sorted((current, candidate)))
-            if pair_key in seen_pairs:
-                continue
-            seen_pairs.add(pair_key)
-            db.add_duplicate_pair(
-                {"source": current[0], "illust_id": current[1],
-                 "page_index": current[2]},
-                {"source": candidate[0], "illust_id": candidate[1],
-                 "page_index": candidate[2]},
-                distance,
-                aspect_delta,
-                reason="hash_similar",
-                origin="scan",
-            )
-            added += 1
+    for left_index, left_source in enumerate(sources):
+        if stop_check and stop_check():
+            break
+        left_records = by_source[left_source]
+        for right_source in sources[left_index + 1:]:
+            if stop_check and stop_check():
+                break
+            right_index = indexes.get(right_source)
+            if right_index is None:
+                right_index = HashIndex(by_source[right_source])
+                indexes[right_source] = right_index
+            for record in left_records:
+                if stop_check and stop_check():
+                    break
+                current = (
+                    left_source,
+                    int(record["illust_id"]),
+                    int(record["page_index"]),
+                )
+                hits = right_index.query(
+                    record["phash"],
+                    float(record.get("aspect") or 0),
+                    threshold=threshold,
+                    aspect_tolerance=aspect_tolerance,
+                )
+                for other, distance, aspect_delta in hits:
+                    candidate = (
+                        str(other["source"]),
+                        int(other["illust_id"]),
+                        int(other["page_index"]),
+                    )
+                    if candidate[0] == current[0] or candidate == current:
+                        continue
+                    pair_key = tuple(sorted((current, candidate)))
+                    if pair_key in seen_pairs:
+                        continue
+                    seen_pairs.add(pair_key)
+                    db.add_duplicate_pair(
+                        {"source": current[0], "illust_id": current[1],
+                         "page_index": current[2]},
+                        {"source": candidate[0], "illust_id": candidate[1],
+                         "page_index": candidate[2]},
+                        distance,
+                        aspect_delta,
+                        reason="hash_similar",
+                        origin="scan",
+                    )
+                    added += 1
     return added
 
 
@@ -242,7 +266,11 @@ def record_exact_link_pair(db, source, illust_id, page_index, kept, links):
     seen = set()
     for ref in refs:
         key = (str(ref["source"]), int(ref["illust_id"]), int(ref.get("page_index", 0)))
-        if key == (source, int(illust_id), int(page_index)) or key in seen:
+        if (
+            key[0] == str(source)
+            or key == (source, int(illust_id), int(page_index))
+            or key in seen
+        ):
             continue
         seen.add(key)
         db.add_duplicate_pair(
@@ -323,11 +351,7 @@ def register_saved_image(db, source, illust_id, page_index, file_path, config=No
         row
         for row in db.get_image_hashes()
         if row.get("phash")
-        and (
-            str(row.get("source")) != str(source)
-            or int(row.get("illust_id")) != illust_id
-            or int(row.get("page_index")) != page_index
-        )
+        and str(row.get("source")) != str(source)
     ]
     threshold = _config_get(config, "dedup_phash_threshold", 8)
     try:

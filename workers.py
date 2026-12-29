@@ -1,7 +1,14 @@
+import os
 import threading
 from collections import deque
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from typing import List, Optional
 
 from pathlib import Path
@@ -12,6 +19,9 @@ from image_utils import HashIndex, compute_image_hashes
 from providers.base import UnavailableIllustError
 
 
+_BASE_COMPUTE_IMAGE_HASHES = compute_image_hashes
+
+
 class HashScanWorker(QThread):
     """Compute missing local image hashes and create review-only candidates."""
 
@@ -19,11 +29,13 @@ class HashScanWorker(QThread):
     finished_summary = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, db, config):
+    def __init__(self, db, config, use_processes=True, max_workers=None):
         super().__init__()
         self.db = db
         self.config = config
         self._stop_event = threading.Event()
+        self._use_processes = bool(use_processes)
+        self._max_workers = max_workers
 
     def stop(self):
         self._stop_event.set()
@@ -46,6 +58,109 @@ class HashScanWorker(QThread):
             "page_index": int(row["page_index"]),
         }
 
+    def _process_worker_count(self, item_count):
+        if self._max_workers is not None:
+            limit = max(1, int(self._max_workers))
+        else:
+            limit = min(3, max(1, os.cpu_count() or 1))
+        return max(1, min(limit, max(1, item_count)))
+
+    def _iter_hash_results(self, items):
+        """Yield hash results from a bounded process pool, with safe fallback.
+
+        Only plain file paths are sent to child processes; ``Database`` and Qt
+        objects stay in this worker thread.  If multiprocessing is unavailable
+        (or the hash function is monkeypatched in tests), remaining items are
+        hashed sequentially instead of failing the whole scan.
+        """
+        total = len(items)
+        if total == 0:
+            return
+
+        use_pool = (
+            self._use_processes
+            and total > 0
+            and compute_image_hashes is _BASE_COMPUTE_IMAGE_HASHES
+        )
+        if not use_pool:
+            for index, item in enumerate(items):
+                if self._stop_event.is_set():
+                    return
+                yield index, item, compute_image_hashes(item["file_path"])
+            return
+
+        worker_count = self._process_worker_count(total)
+        executor = None
+        pending = {}
+        processed = set()
+        next_index = 0
+        try:
+            executor = ProcessPoolExecutor(max_workers=worker_count)
+            while next_index < total and len(pending) < worker_count:
+                if self._stop_event.is_set():
+                    break
+                pending[
+                    executor.submit(
+                        compute_image_hashes, items[next_index]["file_path"]
+                    )
+                ] = next_index
+                next_index += 1
+
+            while pending and not self._stop_event.is_set():
+                done, _ = wait(
+                    tuple(pending.keys()),
+                    timeout=0.1,
+                    return_when=FIRST_COMPLETED,
+                )
+                if not done:
+                    continue
+                for future in done:
+                    index = pending.pop(future)
+                    item = items[index]
+                    try:
+                        data = future.result()
+                    except Exception:
+                        # A single broken pool worker should not abort a scan;
+                        # recompute this item in the current process.
+                        data = compute_image_hashes(item["file_path"])
+                    if index in processed:
+                        continue
+                    processed.add(index)
+                    yield index, item, data
+                    while (
+                        next_index < total
+                        and len(pending) < worker_count
+                        and not self._stop_event.is_set()
+                    ):
+                        pending[
+                            executor.submit(
+                                compute_image_hashes,
+                                items[next_index]["file_path"],
+                            )
+                        ] = next_index
+                        next_index += 1
+        except Exception:
+            # ProcessPoolExecutor can be unavailable in restricted or
+            # misconfigured environments.  Fall through to sequential hashing.
+            pass
+        finally:
+            if executor is not None:
+                for future in pending:
+                    future.cancel()
+                try:
+                    executor.shutdown(wait=True, cancel_futures=True)
+                except Exception:
+                    pass
+
+        if self._stop_event.is_set():
+            return
+        for index, item in enumerate(items):
+            if index in processed:
+                continue
+            if self._stop_event.is_set():
+                return
+            yield index, item, compute_image_hashes(item["file_path"])
+
     def run(self):
         scanned = 0
         failed = 0
@@ -56,16 +171,22 @@ class HashScanWorker(QThread):
 
             total = len(items)
             computed = []
-            for index, item in enumerate(items, start=1):
+            if total:
+                mode = "多进程" if self._use_processes else "后台"
+                self.progress.emit(
+                    0, total, f"正在{mode}扫描相似图片（共 {total} 张）…"
+                )
+            completed = 0
+            for _index, item, data in self._iter_hash_results(items):
                 if self._stop_event.is_set():
                     stopped = True
                     break
+                completed += 1
                 label = (
-                    f"扫描相似图片 {index}/{total} "
+                    f"扫描相似图片 {completed}/{total} "
                     f"({item['source']} #{item['illust_id']})"
                 )
-                self.progress.emit(index, total, label)
-                data = compute_image_hashes(item["file_path"])
+                self.progress.emit(completed, total, label)
                 if not data:
                     failed += 1
                     continue
@@ -75,6 +196,9 @@ class HashScanWorker(QThread):
                 )
                 scanned += 1
                 computed.append((item, data))
+
+            if self._stop_event.is_set():
+                stopped = True
 
             try:
                 threshold = int(self._config_value("dedup_phash_threshold", 8))
@@ -89,18 +213,30 @@ class HashScanWorker(QThread):
                     record for record in self.db.get_image_hashes()
                     if record.get("phash")
                 ]
-            index = HashIndex(records) if records else None
+            by_source = {}
+            for record in records:
+                by_source.setdefault(str(record["source"]), []).append(record)
+            indexes = {
+                source: HashIndex(source_records)
+                for source, source_records in by_source.items()
+            }
             seen_pairs = set()
             for item, data in computed:
                 if self._stop_event.is_set():
                     stopped = True
                     break
                 current = self._ref(item)
-                hits = index.query(
-                    data["phash"],
-                    data["aspect"],
-                    threshold=threshold,
-                ) if index else []
+                current_source = str(current["source"])
+                hits = []
+                for source, index in indexes.items():
+                    if source == current_source:
+                        continue
+                    hits.extend(index.query(
+                        data["phash"],
+                        data["aspect"],
+                        threshold=threshold,
+                    ))
+                hits.sort(key=lambda hit: (hit[1], hit[2]))
                 for record, distance, aspect_delta in hits:
                     if self._stop_event.is_set():
                         stopped = True
@@ -110,7 +246,10 @@ class HashScanWorker(QThread):
                         "illust_id": int(record["illust_id"]),
                         "page_index": int(record["page_index"]),
                     }
-                    if other == current:
+                    if (
+                        str(other["source"]) == current_source
+                        or other == current
+                    ):
                         continue
                     pair_key = tuple(sorted((
                         (
@@ -146,6 +285,41 @@ class HashScanWorker(QThread):
                 "failed": failed,
                 "pairs_added": pairs_added,
                 "stopped": stopped,
+            })
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class PairRebuildWorker(QThread):
+    """Rebuild cross-site pHash candidates without blocking the UI thread."""
+
+    finished_summary = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, db, threshold):
+        super().__init__()
+        try:
+            self.threshold = int(threshold)
+        except (TypeError, ValueError):
+            self.threshold = 8
+        self.db = db
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def run(self):
+        try:
+            import library_service
+
+            rebuilt = library_service.rebuild_scan_pairs(
+                self.db,
+                self.threshold,
+                stop_check=self._stop_event.is_set,
+            )
+            self.finished_summary.emit({
+                "rebuilt": rebuilt,
+                "stopped": self._stop_event.is_set(),
             })
         except Exception as exc:
             self.failed.emit(str(exc))

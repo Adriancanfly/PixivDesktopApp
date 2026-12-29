@@ -1041,6 +1041,7 @@ class Database:
         conn = self._conn()
         pair_rows = conn.execute(
             "SELECT * FROM duplicate_pairs WHERE status='pending' "
+            "AND source_a != source_b "
             "ORDER BY created_at DESC, id DESC"
         ).fetchall()
         if not pair_rows:

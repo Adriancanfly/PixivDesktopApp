@@ -1,3 +1,4 @@
+import multiprocessing
 import sys
 
 from PySide6.QtGui import QFont, QIcon
@@ -9,6 +10,7 @@ from ui.styles import apply_glass_style
 
 
 def main():
+    multiprocessing.freeze_support()
     app = QApplication(sys.argv)
     app.setApplicationName("PixivDesktopApp")
     icon_path = RESOURCE_DIR / "assets" / "app.ico"
@@ -36,4 +38,5 @@ def main():
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()
