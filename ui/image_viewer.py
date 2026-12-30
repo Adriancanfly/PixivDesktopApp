@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -35,6 +36,7 @@ class ImageViewerDialog(GlassDialog):
     bookmark_changed = Signal(int, bool)
     artist_requested = Signal(int, str)
     tag_clicked = Signal(str)
+    blacklist_changed = Signal(list)
 
     def __init__(self, illust_detail: dict, client, db, parent=None):
         title = f"#{illust_detail['illust_id']} - {illust_detail.get('title', '')}"
@@ -165,6 +167,15 @@ class ImageViewerDialog(GlassDialog):
         self.artist_btn.setProperty("variant", "blue")
         self.artist_btn.setProperty("align", "left")
         self.artist_btn.clicked.connect(self._go_to_artist)
+        supports_blacklist = self._blacklist_provider() is not None
+        if supports_blacklist:
+            self.artist_btn.setToolTip(
+                "点击跳转到该画师主页（右键可将画师加入黑名单）"
+            )
+            self.artist_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+            self.artist_btn.customContextMenuRequested.connect(
+                self._show_artist_context_menu
+            )
         side_layout.addWidget(self.artist_btn)
 
         orient = ORIENT_LABEL.get(self.detail.get("orientation", "unknown"), "未知")
@@ -199,7 +210,11 @@ class ImageViewerDialog(GlassDialog):
         )
         side_layout.addWidget(self.follow_btn)
 
-        tag_title = QLabel("作品标签（点击搜索）：")
+        tag_title = QLabel(
+            "作品标签（左键搜索，右键加入黑名单）："
+            if supports_blacklist
+            else "作品标签（点击搜索）："
+        )
         tag_title.setProperty("role", "accent")
         side_layout.addWidget(tag_title)
 
@@ -303,6 +318,7 @@ class ImageViewerDialog(GlassDialog):
             item = self.tag_box.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
+        supports_blacklist = self._blacklist_provider() is not None
         tags = self.detail.get("tags") or []
         if not tags:
             self.tag_box.addWidget(QLabel("暂无标签"))
@@ -312,9 +328,20 @@ class ImageViewerDialog(GlassDialog):
                 display = tname + (f"  ({t['translated_name']})" if t.get("translated_name") else "")
                 btn = QPushButton(f"#{display}")
                 btn.setCursor(Qt.PointingHandCursor)
-                btn.setToolTip(f"点击搜索标签：{tname}")
+                btn.setToolTip(
+                    f"左键搜索标签：{tname}\n右键可加入黑名单"
+                    if supports_blacklist
+                    else f"点击搜索标签：{tname}"
+                )
                 btn.setProperty("variant", "tag")
                 btn.clicked.connect(lambda _c=False, tn=tname: self._on_tag_clicked(tn))
+                if supports_blacklist:
+                    btn.setContextMenuPolicy(Qt.CustomContextMenu)
+                    btn.customContextMenuRequested.connect(
+                        lambda pos, tn=tname, b=btn: self._show_tag_context_menu(
+                            b, pos, tn
+                        )
+                    )
                 self.tag_box.addWidget(btn)
         self.tag_box.addStretch()
 
@@ -466,3 +493,64 @@ class ImageViewerDialog(GlassDialog):
     def _on_tag_clicked(self, tag_name: str):
         self.tag_clicked.emit(tag_name)
         self.accept()
+
+    def _blacklist_provider(self):
+        provider = self.client
+        if provider is not None and getattr(provider, "supports_tag_blacklist", False):
+            return provider
+        return None
+
+    def _show_tag_context_menu(self, button, pos, tag_name: str):
+        if self._blacklist_provider() is None:
+            return
+        menu = QMenu(self)
+        action = menu.addAction(f"加入黑名单：#{tag_name}")
+        chosen = menu.exec(button.mapToGlobal(pos))
+        if chosen is action:
+            self._apply_blacklist_tag(tag_name, "标签")
+
+    def _show_artist_context_menu(self, pos):
+        if self._blacklist_provider() is None:
+            return
+        tag = (
+            (self.detail.get("artist_account") or "").strip().lower().replace(" ", "_")
+            or (self.detail.get("artist_name") or "").strip().lower().replace(" ", "_")
+        )
+        if not tag:
+            return
+        menu = QMenu(self)
+        action = menu.addAction(f"将画师加入黑名单：#{tag}")
+        chosen = menu.exec(self.artist_btn.mapToGlobal(pos))
+        if chosen is action:
+            self._apply_blacklist_tag(tag, "画师")
+
+    def _apply_blacklist_tag(self, tag_name: str, kind: str) -> bool:
+        provider = self._blacklist_provider()
+        tag = (tag_name or "").strip()
+        if provider is None or not tag:
+            return False
+        try:
+            if hasattr(provider, "add_blacklist_tag"):
+                tags = provider.add_blacklist_tag(tag)
+            else:
+                tags = list(provider.get_blacklist_tags() or [])
+                if not any(str(t).strip().lower() == tag.lower() for t in tags):
+                    tags.append(tag)
+                    provider.set_blacklist_tags(tags)
+        except Exception as e:
+            error(self, "加入黑名单失败", str(e))
+            return False
+        enabled = True
+        if hasattr(provider, "is_blacklist_enabled"):
+            try:
+                enabled = bool(provider.is_blacklist_enabled())
+            except Exception:
+                enabled = True
+        hint = "" if enabled else "\n当前黑名单已关闭，可在在线浏览的「黑名单」中开启。"
+        success(
+            self,
+            "已加入黑名单",
+            f"{kind} #{tag} 已加入本地黑名单。{hint}",
+        )
+        self.blacklist_changed.emit(list(tags))
+        return True

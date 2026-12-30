@@ -262,6 +262,7 @@ class OnlineBrowserWidget(QWidget):
         self._feed_pages: List[dict] = []
         self._page_index: int = 0
         self._page_busy: bool = False
+        self._scroll_restore_token: int = 0
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(100)
@@ -613,6 +614,15 @@ class OnlineBrowserWidget(QWidget):
         self.artist_exclude_btn.clicked.connect(self._toggle_header_exclude)
         name_row.addWidget(self.artist_exclude_btn)
 
+        self.artist_blacklist_btn = QPushButton("加入黑名单")
+        self.artist_blacklist_btn.setCursor(Qt.PointingHandCursor)
+        self.artist_blacklist_btn.setVisible(False)
+        self.artist_blacklist_btn.setToolTip(
+            "将该画师加入标签黑名单（仅影响在线浏览，不影响自动下载）"
+        )
+        self.artist_blacklist_btn.clicked.connect(self._toggle_artist_blacklist)
+        name_row.addWidget(self.artist_blacklist_btn)
+
         self.artist_dl_all_btn = QPushButton("⬇ 下载全部作品")
         self.artist_dl_all_btn.setCursor(Qt.PointingHandCursor)
         self.artist_dl_all_btn.setToolTip("手动下载该画师的全部静态作品（不受「排除自动下载」影响）")
@@ -798,9 +808,20 @@ class OnlineBrowserWidget(QWidget):
             return
         try:
             count = len(provider.get_blacklist_tags())
+            enabled = bool(provider.is_blacklist_enabled())
         except Exception:
             count = 0
-        self.blacklist_btn.setText(f"黑名单 {count}" if count else "黑名单")
+            enabled = True
+        label = f"黑名单 {count}" if count else "黑名单"
+        if not enabled:
+            label += "（关）"
+        self.blacklist_btn.setText(label)
+        state_txt = "已启用" if enabled else "已关闭"
+        self.blacklist_btn.setToolTip(
+            f"标签黑名单当前{state_txt}：仅在线浏览过滤，不影响自动下载"
+            "（点击打开设置/开关）"
+        )
+        self._refresh_artist_blacklist_btn()
 
     def _open_blacklist_dialog(self):
         provider = self.active_provider
@@ -1009,7 +1030,36 @@ class OnlineBrowserWidget(QWidget):
         empty_layout.addWidget(hint)
         self.grid_layout.addWidget(empty, 0, 0)
 
-    def _render_page_cards(self, reset_scroll: bool = False):
+    def _schedule_scroll_restore(self, value: int):
+        self._scroll_restore_token += 1
+        token = self._scroll_restore_token
+        target = max(0, int(value or 0))
+
+        def _apply(attempt: int = 0):
+            if token != self._scroll_restore_token:
+                return
+            try:
+                bar = self.scroll.verticalScrollBar()
+                maximum = bar.maximum()
+                if target <= 0:
+                    bar.setValue(0)
+                    return
+                if maximum >= target or attempt >= 20:
+                    bar.setValue(min(target, maximum))
+                    return
+                if maximum > 0:
+                    bar.setValue(maximum)
+                # The grid layout may not have reported its final height yet;
+                # retry on the next event-loop turn until the target is reachable.
+                QTimer.singleShot(0, lambda a=attempt + 1: _apply(a))
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(0, _apply)
+
+    def _render_page_cards(
+        self, reset_scroll: bool = False, scroll_value: Optional[int] = None
+    ):
         provider = self.active_provider
         self._refresh_blacklist_button()
         inc_tokens = _split_tag_tokens(self.include_filter_edit.text())
@@ -1042,10 +1092,18 @@ class OnlineBrowserWidget(QWidget):
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         avail_w = max(240, self.scroll.viewport().width() - 24)
         cols = max(1, avail_w // 222)
+        bookmark_ids = set()
+        if provider is not None and getattr(provider, "supports_bookmarks", False):
+            try:
+                bookmark_ids = self.db.get_online_bookmark_ids(source=self.active_source)
+            except Exception:
+                bookmark_ids = set()
         need_thumbs = []
         need_avatars = {}
         for idx, il in enumerate(filtered):
             iid = il["illust_id"]
+            if int(iid) in bookmark_ids:
+                il["is_bookmarked"] = True
             already = self.db.has_image(iid, 0, source=self.active_source) is not None
             cached = provider.get_cached_thumb_path(iid) if provider else None
             aid = int(il.get("artist_id", 0) or 0)
@@ -1095,10 +1153,12 @@ class OnlineBrowserWidget(QWidget):
                 lambda aid, path, g=gen: self._on_card_avatar_ready(g, aid, path)
             )
             aworker.start()
-        if reset_scroll:
-            QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
+        if scroll_value is not None:
+            self._schedule_scroll_restore(scroll_value)
+        elif reset_scroll:
+            self._schedule_scroll_restore(0)
         elif scroll_val > 0:
-            QTimer.singleShot(0, lambda v=scroll_val: self.scroll.verticalScrollBar().setValue(v))
+            self._schedule_scroll_restore(scroll_val)
 
     def _on_card_avatar_ready(self, gen: int, artist_id: int, path: str):
         if gen != self._feed_gen:
@@ -1110,7 +1170,9 @@ class OnlineBrowserWidget(QWidget):
             except RuntimeError:
                 pass
 
-    def _render_artists_page(self, reset_scroll: bool = False):
+    def _render_artists_page(
+        self, reset_scroll: bool = False, scroll_value: Optional[int] = None
+    ):
         provider = self.active_provider
         scroll_val = 0 if reset_scroll else self.scroll.verticalScrollBar().value()
         self._stop_media_workers()
@@ -1146,10 +1208,12 @@ class OnlineBrowserWidget(QWidget):
             self._track_worker(aw)
             aw.avatar_ready.connect(lambda aid, path, g=gen: self._on_avatar_ready(g, aid, path))
             aw.start()
-        if reset_scroll:
-            QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
+        if scroll_value is not None:
+            self._schedule_scroll_restore(scroll_value)
+        elif reset_scroll:
+            self._schedule_scroll_restore(0)
         elif scroll_val > 0:
-            QTimer.singleShot(0, lambda v=scroll_val: self.scroll.verticalScrollBar().setValue(v))
+            self._schedule_scroll_restore(scroll_val)
 
     def _update_artist_header(self, fallback_avatar_url: str = ""):
         provider = self.active_provider
@@ -1169,10 +1233,18 @@ class OnlineBrowserWidget(QWidget):
         self.artist_dl_all_btn.setVisible(
             bool(provider and getattr(provider, "supports_auto_download", False))
         )
+        self.artist_blacklist_btn.setVisible(
+            bool(
+                is_artist
+                and provider
+                and getattr(provider, "supports_tag_blacklist", False)
+            )
+        )
         if not is_artist:
             self._artist_follow_hint = None
             self.artist_exclude_btn.setVisible(False)
             return
+        self._refresh_artist_blacklist_btn()
         self.artist_name_lbl.setText(self.current_artist_name or f"画师 {self.current_artist_id}")
         self.artist_id_lbl.setText(f"ID: {self.current_artist_id}")
         hint = getattr(self, "_artist_follow_hint", None)
@@ -1218,6 +1290,16 @@ class OnlineBrowserWidget(QWidget):
                 webbrowser.open(url)
 
     def _push_history(self):
+        view_state = {
+            "feed_pages": list(self._feed_pages),
+            "items": list(self.items),
+            "artists": list(self.artists),
+            "next_cursor": self.next_cursor,
+            "page_index": int(self._page_index),
+            "scroll": int(self.scroll.verticalScrollBar().value()),
+            "include_filter": self.include_filter_edit.text(),
+            "exclude_filter": self.exclude_filter_edit.text(),
+        }
         self._nav_history.append(
             {
                 "mode": self.current_mode,
@@ -1226,6 +1308,7 @@ class OnlineBrowserWidget(QWidget):
                 "artist_account": self.current_artist_account,
                 "keyword": self.search_edit.text().strip(),
                 "ranking_mode": self.rank_combo.currentData() or "",
+                "view": view_state,
             }
         )
         self.back_btn.setVisible(True)
@@ -1261,10 +1344,50 @@ class OnlineBrowserWidget(QWidget):
         )
 
         self.search_edit.setText(prev["keyword"])
+        view = prev.get("view") if isinstance(prev.get("view"), dict) else None
+        if view is not None:
+            inc = view.get("include_filter")
+            exc = view.get("exclude_filter")
+            if inc is not None:
+                self.include_filter_edit.blockSignals(True)
+                self.include_filter_edit.setText(str(inc))
+                self.include_filter_edit.blockSignals(False)
+            if exc is not None:
+                self.exclude_filter_edit.blockSignals(True)
+                self.exclude_filter_edit.setText(str(exc))
+                self.exclude_filter_edit.blockSignals(False)
         self._tag_source = "artist" if self.current_mode == "artist" else "fav"
         self._refresh_tag_source_btns()
+        has_filter = bool(
+            _split_tag_tokens(self.include_filter_edit.text())
+            or _split_tag_tokens(self.exclude_filter_edit.text())
+        )
+        self.clear_filter_btn.setVisible(has_filter)
+        self._refresh_tool_buttons()
+        restore_view = bool(view is not None and view.get("feed_pages"))
+        if restore_view:
+            # Invalidate any in-flight workers from the page being left before
+            # rebuilding widgets for the restored snapshot.
+            self._feed_gen += 1
+            self._stop_media_workers()
         self._update_artist_header()
-        self.load_feed(reset=True)
+        if restore_view:
+            # Restore the cached pages in place so the previous page number and
+            # scroll position are kept without hitting the network again.
+            self._feed_pages = list(view.get("feed_pages") or [])
+            self.items = list(view.get("items") or [])
+            self.artists = list(view.get("artists") or [])
+            self.next_cursor = view.get("next_cursor")
+            page_index = int(view.get("page_index", 0) or 0)
+            page_index = max(0, min(page_index, len(self._feed_pages) - 1))
+            self._page_index = page_index
+            self._page_busy = False
+            self.go_btn.setEnabled(True)
+            self._show_page(
+                page_index, scroll_value=int(view.get("scroll", 0) or 0)
+            )
+        else:
+            self.load_feed(reset=True)
 
     def _select_mode_combo(self, mode: str):
         """Sync the mode combo box with the active mode, including the search result mode."""
@@ -1397,6 +1520,109 @@ class OnlineBrowserWidget(QWidget):
         name = (artist_name or "").strip()
         return name.lower().replace(" ", "_") if name else ""
 
+    def _current_artist_tag(self) -> str:
+        tag = (self.current_artist_account or "").strip().lower().replace(" ", "_")
+        provider = self.active_provider
+        if not tag and self.current_artist_id and provider is not None:
+            resolver = getattr(provider, "resolve_artist_tag", None)
+            if callable(resolver):
+                try:
+                    tag = (
+                        resolver(self.current_artist_id, self.current_artist_name) or ""
+                    ).strip().lower().replace(" ", "_")
+                except Exception:
+                    tag = ""
+        if not tag and (self.current_artist_name or "").strip():
+            tag = self.current_artist_name.strip().lower().replace(" ", "_")
+        return tag
+
+    def _refresh_artist_blacklist_btn(self):
+        provider = self.active_provider
+        if not hasattr(self, "artist_blacklist_btn"):
+            return
+        supported = bool(
+            provider and getattr(provider, "supports_tag_blacklist", False)
+        )
+        is_artist = bool(self.current_mode == "artist" and self.current_artist_id)
+        if not (supported and is_artist):
+            self.artist_blacklist_btn.setVisible(False)
+            return
+        self.artist_blacklist_btn.setVisible(True)
+        tag = self._current_artist_tag()
+        blacklisted = False
+        if tag and hasattr(provider, "is_tag_blacklisted"):
+            try:
+                blacklisted = bool(provider.is_tag_blacklisted(tag))
+            except Exception:
+                blacklisted = False
+        if blacklisted:
+            self.artist_blacklist_btn.setText("移出黑名单")
+            self.artist_blacklist_btn.setToolTip(
+                f"画师标签 #{tag} 已在黑名单中；点击移出"
+                "（黑名单仅影响在线浏览，不影响自动下载）"
+            )
+            theme.set_prop(self.artist_blacklist_btn, "variant", "orange")
+        else:
+            self.artist_blacklist_btn.setText("加入黑名单")
+            self.artist_blacklist_btn.setToolTip(
+                f"将画师标签 #{tag or '未知'} 加入黑名单：在线浏览隐藏其作品"
+                "（不影响自动下载）"
+            )
+            theme.set_prop(self.artist_blacklist_btn, "variant", "")
+
+    def _toggle_artist_blacklist(self):
+        provider = self.active_provider
+        if (
+            not provider
+            or not getattr(provider, "supports_tag_blacklist", False)
+            or not self.current_artist_id
+        ):
+            return
+        tag = self._current_artist_tag()
+        if not tag:
+            info(self, "无法加入黑名单", "未能确定该画师的站点标签。")
+            return
+        try:
+            blacklisted = any(
+                str(t).strip().lower() == tag
+                for t in (provider.get_blacklist_tags() or [])
+            )
+            if blacklisted:
+                if hasattr(provider, "remove_blacklist_tag"):
+                    provider.remove_blacklist_tag(tag)
+                else:
+                    provider.set_blacklist_tags(
+                        [
+                            t
+                            for t in (provider.get_blacklist_tags() or [])
+                            if str(t).strip().lower() != tag
+                        ]
+                    )
+            else:
+                if hasattr(provider, "add_blacklist_tag"):
+                    provider.add_blacklist_tag(tag)
+                else:
+                    tags = list(provider.get_blacklist_tags() or [])
+                    tags.append(tag)
+                    provider.set_blacklist_tags(tags)
+        except Exception as e:
+            error(self, "黑名单操作失败", str(e))
+            return
+        self._refresh_blacklist_button()
+        self._refresh_artist_blacklist_btn()
+        enabled = True
+        if hasattr(provider, "is_blacklist_enabled"):
+            try:
+                enabled = bool(provider.is_blacklist_enabled())
+            except Exception:
+                enabled = True
+        name = self.current_artist_name or f"画师 {self.current_artist_id}"
+        if blacklisted:
+            self.status_changed.emit(f"已将画师 #{tag} 移出黑名单")
+        else:
+            suffix = "" if enabled else "（当前黑名单已关闭，开启后在线浏览才会过滤）"
+            self.status_changed.emit(f"已将画师 {name}（#{tag}）加入黑名单{suffix}")
+
     def load_artist(self, artist_id: int, artist_name: str, artist_account: str = ""):
         if self.current_mode == "artist" and self.current_artist_id == artist_id:
             return
@@ -1481,7 +1707,7 @@ class OnlineBrowserWidget(QWidget):
         worker.failed.connect(lambda err, g=gen: self._on_feed_failed(g, err))
         worker.start()
 
-    def _show_page(self, page_index: int):
+    def _show_page(self, page_index: int, scroll_value: Optional[int] = None):
         if page_index < 0 or page_index >= len(self._feed_pages):
             return
         self._page_index = page_index
@@ -1491,11 +1717,11 @@ class OnlineBrowserWidget(QWidget):
         if self.current_mode == "following_artists":
             self.artists = list(page.get("artists") or [])
             self.items = []
-            self._render_artists_page(reset_scroll=True)
+            self._render_artists_page(reset_scroll=True, scroll_value=scroll_value)
         else:
             self.items = list(page.get("items") or [])
             self.artists = []
-            self._render_page_cards(reset_scroll=True)
+            self._render_page_cards(reset_scroll=True, scroll_value=scroll_value)
 
     def _prev_page(self):
         if self._page_busy or self._page_index <= 0:
@@ -1556,8 +1782,29 @@ class OnlineBrowserWidget(QWidget):
             self._feed_pages[page_index] = page
         else:
             self._feed_pages.append(page)
+        provider = self.active_provider
         if self.current_mode == "bookmarks" and items:
+            for it in items:
+                it["is_bookmarked"] = True
             self.db.upsert_online_bookmarks_batch(items, source=self.active_source)
+        elif (
+            items
+            and provider is not None
+            and getattr(provider, "feed_reports_bookmark_state", False)
+            and getattr(provider, "is_logged_in", False)
+        ):
+            # Keep the local bookmark cache in sync with sites that return a
+            # reliable per-work favorite flag in feed payloads.
+            for it in items:
+                iid = int(it.get("illust_id") or 0)
+                if not iid:
+                    continue
+                if it.get("is_bookmarked"):
+                    self.db.upsert_online_bookmark(
+                        iid, it.get("tags") or [], source=self.active_source
+                    )
+                elif it.get("bookmark_state_known", True):
+                    self.db.remove_online_bookmark(iid, source=self.active_source)
         # If we just entered artist mode and didn't have a cached avatar yet, grab it from the first work
         if self.current_mode == "artist" and items:
             first = items[0]
@@ -1566,6 +1813,7 @@ class OnlineBrowserWidget(QWidget):
                 self.artist_name_lbl.setText(self.current_artist_name)
             if not self.current_artist_account and first.get("artist_account"):
                 self.current_artist_account = str(first["artist_account"]).strip()
+                self._refresh_artist_blacklist_btn()
             if "artist_is_followed" in first:
                 followed_now = bool(first.get("artist_is_followed"))
                 self._current_artist_followed = followed_now
@@ -1609,6 +1857,7 @@ class OnlineBrowserWidget(QWidget):
         dlg = OnlineImageViewerDialog(illust, provider, self.db, self.config, already_saved=already, parent=self)
         dlg.bookmark_changed.connect(self._sync_bookmark_state)
         dlg.follow_changed.connect(self._sync_follow_state)
+        dlg.blacklist_changed.connect(self._on_blacklist_saved)
         dlg.illust_downloaded.connect(lambda iid: self._on_single_dl_ok(iid, 1, 0))
         dlg.artist_requested.connect(self.load_artist)
         dlg.tag_clicked.connect(self._search_by_tag)
@@ -1640,16 +1889,26 @@ class OnlineBrowserWidget(QWidget):
         candidates = list(self.items)
         for pg in self._feed_pages:
             candidates.extend(pg.get("items") or [])
+        for entry in self._nav_history:
+            view = entry.get("view") if isinstance(entry.get("view"), dict) else None
+            if not view:
+                continue
+            candidates.extend(view.get("items") or [])
+            for pg in view.get("feed_pages") or []:
+                candidates.extend(pg.get("items") or [])
         for it in candidates:
             if it.get("illust_id") == illust_id:
                 it["is_bookmarked"] = new_state
                 if matched is None:
                     matched = it
         if new_state:
+            tags = (matched or {}).get("tags") or []
+            if not tags and card is not None:
+                tags = card.illust.get("tags") or []
+            self.db.upsert_online_bookmark(
+                illust_id, tags, source=self.active_source
+            )
             if matched is not None:
-                self.db.upsert_online_bookmark(
-                    illust_id, matched.get("tags") or [], source=self.active_source
-                )
                 self.bookmarked_illust.emit(matched)
         else:
             self.db.remove_online_bookmark(illust_id, source=self.active_source)
@@ -1721,6 +1980,12 @@ class OnlineBrowserWidget(QWidget):
         self.sync_bm_btn.setEnabled(True)
         self.sync_bm_btn.setText("同步新收藏")
         self._populate_fav_tags()
+        if (
+            self.current_mode != "following_artists"
+            and self.items
+            and not self._page_busy
+        ):
+            self._rerender_filtered_items()
         mode_txt = "遇到已缓存作品已提前停止" if summary.get("stopped_early") else "已同步完毕"
         self.status_changed.emit(
             f"线上收藏同步完成：本次抓取 {summary['fetched_pages']} 页，新增 {summary['added']} 件，共缓存 {summary['total']} 件（{mode_txt}）"

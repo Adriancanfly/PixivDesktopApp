@@ -316,7 +316,7 @@ class ATFBooruAutoListTests(unittest.TestCase):
         self.assertEqual(items[0]["artist_name"], "Bob Artist")
         self.assertIsNone(cursor)
 
-    def test_get_artist_illusts_paginates_official_api_and_uses_account_tag(self):
+    def test_get_artist_illusts_paginates_official_api_and_ignores_blacklist(self):
         provider = _provider_with_cookie()
         provider.AUTO_API_PAGE_LIMIT = 2
         provider._blacklist = ["blocked"]
@@ -346,7 +346,8 @@ class ATFBooruAutoListTests(unittest.TestCase):
         self.assertEqual(calls[0][1]["limit"], 2)
         self.assertEqual(calls[0][1]["page"], 1)
         self.assertIn("real_artist", calls[0][1]["tags"])
-        self.assertIn("-blocked", calls[0][1]["tags"])
+        self.assertNotIn("-blocked", calls[0][1]["tags"])
+        self.assertNotIn("blocked", calls[0][1]["tags"])
         self.assertEqual(calls[1][1]["page"], 2)
         profile.assert_not_called()
         ensure.assert_not_called()
@@ -378,7 +379,7 @@ class ATFBooruAutoListTests(unittest.TestCase):
             self.assertEqual(pages, [])
             self.assertEqual(works, [])
 
-    def test_get_artist_illusts_filters_blacklist_deleted_unsupported_and_duplicates(self):
+    def test_get_artist_illusts_ignores_blacklist_and_filters_deleted_unsupported_duplicates(self):
         provider = _provider_with_cookie()
         provider.AUTO_API_PAGE_LIMIT = 10
         provider._blacklist = ["blocked"]
@@ -396,7 +397,7 @@ class ATFBooruAutoListTests(unittest.TestCase):
             works = provider.get_artist_illusts(
                 1, artist_name="artist", delay=0.0
             )
-        self.assertEqual([w["illust_id"] for w in works], [5, 6])
+        self.assertEqual([w["illust_id"] for w in works], [1, 5, 6])
 
     def test_fetch_auto_feed_bookmarks_requires_verified_real_username(self):
         provider = _provider_with_cookie()
@@ -463,14 +464,15 @@ class ATFBooruAutoListTests(unittest.TestCase):
             items, cursor = provider.fetch_auto_feed(
                 mode="bookmarks", next_qs={"page": 1}
             )
-        self.assertEqual([i["illust_id"] for i in items], [2])
-        self.assertTrue(items[0]["is_bookmarked"])
+        self.assertEqual([i["illust_id"] for i in items], [1, 2])
+        self.assertTrue(items[1]["is_bookmarked"])
         self.assertEqual(cursor, {"page": 2})
         params = api.call_args.kwargs["params"]
         self.assertEqual(params["limit"], 2)
         self.assertEqual(params["page"], 1)
         self.assertIn("ordfav:tester", params["tags"])
-        self.assertIn("-blocked", params["tags"])
+        self.assertNotIn("-blocked", params["tags"])
+        self.assertNotIn("blocked", params["tags"])
 
         with patch.object(
             provider, "_auto_api_get_json", return_value=[_post(3)]

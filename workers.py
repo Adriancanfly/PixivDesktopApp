@@ -1167,6 +1167,13 @@ class BookmarkToggleWorker(QThread):
                 self.provider.remove_bookmark(self.illust_id)
             source = getattr(self.provider, "source_id", "pixiv") or "pixiv"
             self.db.set_illust_bookmarked(self.illust_id, self.target_state, source=source)
+            if self.target_state:
+                detail = self.db.get_illust_detail(self.illust_id, source=source) or {}
+                self.db.upsert_online_bookmark(
+                    self.illust_id, detail.get("tags") or [], source=source
+                )
+            else:
+                self.db.remove_online_bookmark(self.illust_id, source=source)
             self.finished_ok.emit(self.illust_id, self.target_state)
         except Exception as e:
             self.failed.emit(str(e))

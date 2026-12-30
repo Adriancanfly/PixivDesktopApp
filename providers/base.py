@@ -113,6 +113,9 @@ class BaseSourceProvider(ABC):
     supports_artist_page: bool = False
     supports_tag_update: bool = False
     supports_tag_blacklist: bool = False
+    # Whether feed payloads carry a trustworthy per-work bookmark flag.
+    # Pixiv's app API omits it on feed items, so the UI keeps its own cache.
+    feed_reports_bookmark_state: bool = False
     follow_requires_login: bool = True
 
     # ---- Feed mode declaration -------------------------------------------
@@ -292,6 +295,33 @@ class BaseSourceProvider(ABC):
         raise UnsupportedCapabilityError(
             f"{self.display_name or self.source_id} 不支持标签黑名单"
         )
+
+    def is_blacklist_enabled(self) -> bool:
+        return True
+
+    def set_blacklist_enabled(self, enabled: bool) -> None:
+        """Persist the on/off switch for the online tag blacklist (if supported)."""
+        return None
+
+    def is_tag_blacklisted(self, tag: str) -> bool:
+        key = (tag or "").strip().lower()
+        if not key:
+            return False
+        return any(str(t).strip().lower() == key for t in self.get_blacklist_tags())
+
+    def add_blacklist_tag(self, tag: str) -> List[str]:
+        key = (tag or "").strip()
+        tags = list(self.get_blacklist_tags())
+        if key and not any(str(t).strip().lower() == key.lower() for t in tags):
+            tags.append(key)
+            self.set_blacklist_tags(tags)
+        return list(self.get_blacklist_tags())
+
+    def remove_blacklist_tag(self, tag: str) -> List[str]:
+        key = (tag or "").strip().lower()
+        tags = [t for t in self.get_blacklist_tags() if str(t).strip().lower() != key]
+        self.set_blacklist_tags(tags)
+        return list(self.get_blacklist_tags())
 
     # ---- Media caches (optional; providers may override with shared helpers)
     def get_cached_thumb_path(self, illust_id: int) -> Optional[Path]:

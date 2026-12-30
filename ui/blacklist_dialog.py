@@ -1,6 +1,6 @@
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout,
+    QCheckBox, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout,
 )
 
 from ui.dialogs import error
@@ -54,12 +54,21 @@ class BlacklistDialog(GlassDialog):
         layout.addWidget(title)
 
         intro = QLabel(
-            "每行一个标签。启用后，在线列表会自动排除包含这些标签的作品；"
+            "每行一个标签。启用后，仅在线浏览列表会排除包含这些标签的作品；"
+            "自动下载与画师批量下载不会应用黑名单。"
             "登录后可与站点 Settings → Blacklisted tags 双向同步。"
         )
         intro.setWordWrap(True)
         intro.setObjectName("pageSubtitle")
         layout.addWidget(intro)
+
+        self.enabled_cb = QCheckBox("启用标签黑名单（仅在线浏览过滤，不影响自动下载）")
+        try:
+            self.enabled_cb.setChecked(bool(self.provider.is_blacklist_enabled()))
+        except Exception:
+            self.enabled_cb.setChecked(True)
+        self.enabled_cb.toggled.connect(self._on_enabled_toggled)
+        layout.addWidget(self.enabled_cb)
 
         self.editor = QPlainTextEdit()
         self.editor.setPlaceholderText("每行一个标签，例如：\nguro\nscat\nai-generated")
@@ -114,9 +123,21 @@ class BlacklistDialog(GlassDialog):
     def _set_busy(self, busy: bool):
         for btn in (self.fetch_btn, self.local_btn, self.sync_btn, self.close_btn):
             btn.setEnabled(not busy)
+        self.enabled_cb.setEnabled(not busy)
         if not busy and not self.provider.is_logged_in:
             self.fetch_btn.setEnabled(False)
             self.sync_btn.setEnabled(False)
+
+    def _on_enabled_toggled(self, checked: bool):
+        try:
+            self.provider.set_blacklist_enabled(bool(checked))
+        except Exception as e:
+            error(self, "保存失败", str(e))
+            return
+        tags = list(self.provider.get_blacklist_tags())
+        state = "已启用" if checked else "已关闭"
+        self.status_label.setText(f"黑名单{state}（本地已缓存 {len(tags)} 个标签）")
+        self.saved.emit(tags)
 
     def _fetch_from_site(self):
         if self._worker is not None and self._worker.isRunning():

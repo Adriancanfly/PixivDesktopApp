@@ -191,6 +191,7 @@ class ATFBooruProvider(BooruProviderBase):
     supports_tag_blacklist = True
     supports_auto_download = True
     auto_download_uses_api = True
+    feed_reports_bookmark_state = True
     follow_requires_login = False
     LIST_PAGE_SIZE = 24
     AUTO_API_PAGE_LIMIT = 100
@@ -211,6 +212,7 @@ class ATFBooruProvider(BooruProviderBase):
         self._blacklist = []
         self._blacklist_loaded = False
         self._blacklist_synced_from_site = False
+        self._blacklist_enabled = True
         super().__init__(proxy=proxy, config=config)
         self._load_local_state()
 
@@ -241,6 +243,12 @@ class ATFBooruProvider(BooruProviderBase):
                     raw_black = raw_black.splitlines()
                 self._blacklist = [str(x).strip() for x in raw_black if str(x).strip()]
                 self._blacklist_loaded = True
+            raw_enabled = self._account.get("blacklist_enabled", True)
+            if isinstance(raw_enabled, str):
+                raw_enabled = raw_enabled.strip().lower() not in (
+                    "", "0", "false", "no", "off",
+                )
+            self._blacklist_enabled = bool(raw_enabled)
         except Exception:
             pass
 
@@ -319,18 +327,6 @@ class ATFBooruProvider(BooruProviderBase):
             f"ATFBooru 图片请求被拒绝（HTTP {status}），自动下载已停止。"
             "请先手动打开 ATFBooru 完成验证，并重新登录账号后再试。"
         )
-
-    def _auto_local_blacklist(self):
-        tags = []
-        if self._blacklist_loaded:
-            tags.extend(self._blacklist)
-        if self._account is not None:
-            raw = self._account.get("blacklisted_tags", None)
-            if raw is not None:
-                if isinstance(raw, str):
-                    raw = raw.splitlines()
-                tags.extend(raw)
-        return self._clean_tag_lines(tags)
 
     @staticmethod
     def _post_tag_set(post: dict):
@@ -729,6 +725,14 @@ class ATFBooruProvider(BooruProviderBase):
         if self._account is not None:
             self._account.set("blacklisted_tags", clean, auto_save=True)
 
+    def is_blacklist_enabled(self) -> bool:
+        return bool(self._blacklist_enabled)
+
+    def set_blacklist_enabled(self, enabled: bool) -> None:
+        self._blacklist_enabled = bool(enabled)
+        if self._account is not None:
+            self._account.set("blacklist_enabled", bool(enabled), auto_save=True)
+
     def _parse_settings_form(self, text: str):
         m = re.search(
             r'<form[^>]*class="[^"]*edit_user[^"]*"[^>]*action="(/users/\d+)"[^>]*>(.*?)</form>',
@@ -1021,6 +1025,7 @@ class ATFBooruProvider(BooruProviderBase):
             "tags": tags, "thumb_url": preview, "large_url": large_url,
             "original_urls": [file_url] if file_url else [],
             "is_bookmarked": bool(post.get("is_favorited", False)),
+            "bookmark_state_known": "is_favorited" in post,
             "artist_is_followed": self.is_artist_followed_local(artist_id),
             "artist_avatar_url": "",
         }
@@ -1065,12 +1070,7 @@ class ATFBooruProvider(BooruProviderBase):
         if aid:
             self._artist_tags[aid] = tag
 
-        blacklist = [t.lower() for t in self._auto_local_blacklist()]
-        blackset = set(blacklist)
         query_parts = [tag]
-        for item in blacklist:
-            if not item.startswith("-") and ":" not in item:
-                query_parts.append("-" + item)
         query = " ".join(query_parts).strip()
         limit = max(1, int(self.AUTO_API_PAGE_LIMIT))
         results = []
@@ -1094,8 +1094,6 @@ class ATFBooruProvider(BooruProviderBase):
                 if not iid or iid in seen:
                     continue
                 seen.add(iid)
-                if blackset and (self._post_tag_set(post) & blackset):
-                    continue
                 work = self._post_to_work(
                     post,
                     preferred_artist_id=aid,
@@ -1127,8 +1125,6 @@ class ATFBooruProvider(BooruProviderBase):
         page = max(1, int((next_qs or {}).get("page", 1) or 1))
         norm_mode = "favorites" if mode == "bookmarks" else (mode or "latest")
         kw = (keyword or "").strip()
-        blacklist = [t.lower() for t in self._auto_local_blacklist()]
-        blackset = set(blacklist)
         parts = []
         preferred_artist_id = 0
         preferred_artist_name = ""
@@ -1176,9 +1172,6 @@ class ATFBooruProvider(BooruProviderBase):
                 parts.append(kw)
         elif kw:
             parts.append(kw)
-        for item in blacklist:
-            if not item.startswith("-") and ":" not in item:
-                parts.append("-" + item)
         limit = max(1, int(self.AUTO_API_PAGE_LIMIT))
         params = {"limit": limit, "page": page}
         tags = " ".join(parts).strip()
@@ -1196,8 +1189,6 @@ class ATFBooruProvider(BooruProviderBase):
             if not iid or iid in seen:
                 continue
             seen.add(iid)
-            if blackset and (self._post_tag_set(post) & blackset):
-                continue
             work = self._post_to_work(
                 post,
                 preferred_artist_id=preferred_artist_id,
@@ -1229,7 +1220,10 @@ class ATFBooruProvider(BooruProviderBase):
         kw = (keyword or "").strip()
         norm_mode = "favorites" if mode == "bookmarks" else (mode or "latest")
         self._ensure_blacklist_loaded()
-        blacklist = [t.lower() for t in self._clean_tag_lines(self._blacklist)]
+        blacklist = (
+            [t.lower() for t in self._clean_tag_lines(self._blacklist)]
+            if self._blacklist_enabled else []
+        )
         blackset = set(blacklist)
         parts = []
         preferred_artist_id = 0
