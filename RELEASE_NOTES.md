@@ -22,6 +22,10 @@
 ### 测试
 - 新增 11 项回归测试，覆盖收藏红心状态、返回页码与滚动恢复、黑名单开关与持久化、自动下载忽略黑名单、画师/标签拉黑入口；完整测试集共 136 项。
 
+### 打包版联网修复
+- 修复本地打包版因缺少额外 CA 证书文件，导致登录换取 Token 等 HTTPS 请求报 `FileNotFoundError(2, 'No such file or directory')` 的问题。
+- 打包配置现在会自动附带该证书文件，保证桌面版联网、登录与更新功能正常。
+
 **完整变更对比 / Full Changelog**: https://github.com/Adriancanfly/PixivDesktopApp/compare/v1.22.4...v1.22.5
 
 ## v1.22.4 更新内容

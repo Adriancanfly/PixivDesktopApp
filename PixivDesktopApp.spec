@@ -10,8 +10,16 @@ both faster and far more reliable with antivirus / security software.
 User data (data/, downloads/, ...) is stored next to the executable.
 """
 from PyInstaller.utils.hooks import collect_all
+import os as _os
+import ssl as _ssl
 
 datas = [("assets/app.ico", "assets")]
+# Some bundled Python runtimes ship a patched ssl.py that loads an extra
+# sibling CA file. Include it when present so frozen builds keep HTTPS working.
+_ssl_dir = _os.path.dirname(getattr(_ssl, "__file__", "") or "")
+_extra_ca = _os.path.join(_ssl_dir, "codex-rejected-cas.pem")
+if _ssl_dir and _os.path.exists(_extra_ca):
+    datas.append((_extra_ca, "."))
 binaries = []
 hiddenimports = [
     "concurrent.futures.process",
